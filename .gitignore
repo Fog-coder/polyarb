@@ -1,0 +1,84 @@
+# Secrets & credentials
+.env
+.env.local
+.env.*.local
+credentials.json
+service-account*.json
+*.key
+*.pem
+
+# Database
+db/app.db
+db/*.db
+db/*.sqlite
+db/*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+pip-log.txt
+pip-delete-this-directory.txt
+.installed.cfg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# IDE & editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.settings/
+CLAUDE.md
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Tests
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+*.cover
+
+# Logs
+*.log
+logs/
+
+# Temp files
+tmp/
+temp/
+*.tmp
+
+# Claude/ruflo runtime (agents, swarms, metrics, plugins — not code)
+.claude-flow/
+.claude/
+.swarm/
+.mcp.json
+
+# Scratch and temp
+scratch/
+tmp/
+temp/
+*.tmp
+
+# Node (if present)
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# Jupyter
+.ipynb_checkpoints
+*.ipynb

@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="it" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PolyArb — Dashboard</title>
+<link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700&display=swap" rel="stylesheet">
+<style>
+/* ─── TOKENS ─── */
+:root, [data-theme="light"] {
+  --color-bg: #f7f6f2;
+  --color-surface: #f9f8f5;
+  --color-surface-2: #fbfbf9;
+  --color-surface-offset: #f0ede8;
+  --color-border: #d4d1ca;
+  --color-divider: #dcd9d5;
+  --color-text: #1c1a15;
+  --color-text-muted: #7a7974;
+  --color-text-faint: #bab9b4;
+  --color-primary: #01696f;
+  --color-primary-hover: #0c4e54;
+  --color-primary-hl: #cedcd8;
+  --color-success: #437a22;
+  --color-success-hl: #d4dfcc;
+  --color-error: #a12c7b;
+  --color-error-hl: #e0ced7;
+  --color-warning: #964219;
+  --color-warning-hl: #ddcfc6;
+  --color-gold: #d19900;
+  --color-gold-hl: #e9e0c6;
+  --shadow-sm: 0 1px 2px oklch(0.2 0.01 80/0.06);
+  --shadow-md: 0 4px 12px oklch(0.2 0.01 80/0.08);
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --radius-full: 9999px;
+  --font-body:'Satoshi','Inter',sans-serif;
+  --transition: 180ms cubic-bezier(0.16,1,0.3,1);
+  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-base: 1rem; --text-lg: 1.25rem; --text-xl: 1.75rem;
+  --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;--space-5:1.25rem;--space-6:1.5rem;
+}
+[data-theme="dark"] {
+  --color-bg: #101010;
+  --color-surface: #161616;
+  --color-surface-2: #1c1c1c;
+  --color-surface-offset: #1a1a1a;
+  --color-border: #2a2a2a;
+  --color-divider: #222222;
+  --color-text: #e4e3e0;
+  --color-text-muted: #767472;
+  --color-text-faint: #404040;
+  --color-primary: #3d9ea8;
+  --color-primary-hover: #2d8690;
+  --color-primary-hl: #1e3235;
+  --color-success: #6daa45;
+  --color-success-hl: #1e2e18;
+  --color-error: #d163a7;
+  --color-error-hl: #2d1a26;
+  --color-warning: #e08040;
+  --color-warning-hl: #2e1e10;
+  --color-gold: #e8af34;
+  --color-gold-hl: #2a2210;
+}
+
+/* ─── BASE ─── */
+*{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:var(--font-body);font-size:var(--text-sm);color:var(--color-text);background:var(--color-bg);line-height:1.5;overflow:hidden;height:100vh;}
+button{cursor:pointer;background:none;border:none;font:inherit;color:inherit;}
+table{border-collapse:collapse;width:100%;}
+input,select{font:inherit;color:inherit;background:none;}
+
+/* ─── LAYOUT ─── */
+.app{display:grid;grid-template-columns:220px 1fr;grid-template-rows:auto 1fr;height:100vh;}
+.sidebar{grid-row:1/-1;background:var(--color-surface);border-right:1px solid var(--color-border);display:flex;flex-direction:column;overflow-y:auto;}
+.sidebar-logo{padding:var(--space-6);border-bottom:1px solid var(--color-divider);display:flex;align-items:center;gap:var(--space-3);}
+.logo-name{font-weight:700;font-size:var(--text-base);}
+.nav-item{display:flex;align-items:center;gap:var(--space-3);padding:var(--space-2) var(--space-4);margin:0 var(--space-2);border-radius:var(--radius-md);cursor:pointer;color:var(--color-text-muted);font-weight:500;}
+.nav-item:hover{background:var(--color-surface-offset);color:var(--color-text);}
+.nav-item.active{background:var(--color-primary-hl);color:var(--color-primary);}
+.sidebar-section-label{font-size:var(--text-xs);font-weight:600;color:var(--color-text-faint);text-transform:uppercase;padding:var(--space-4) var(--space-4) var(--space-2);}
+
+.header{background:var(--color-surface);border-bottom:1px solid var(--color-border);display:flex;align-items:center;justify-content:space-between;padding:0 var(--space-6);height:60px;}
+.header-right{display:flex;align-items:center;gap:var(--space-3);}
+.btn{display:inline-flex;align-items:center;gap:var(--space-2);padding:var(--space-2) var(--space-4);border-radius:var(--radius-md);font-size:var(--text-xs);font-weight:600;transition:all var(--transition);}
+.btn-primary{background:var(--color-primary);color:#fff;}
+.btn-success{background:var(--color-success);color:#fff;}
+.btn-danger{background:var(--color-error);color:#fff;}
+.btn-ghost{border:1px solid var(--color-border);color:var(--color-text-muted);}
+.controls-sep{width:1px;height:24px;background:var(--color-border);}
+
+.main{overflow-y:auto;padding:var(--space-6);}
+.section{display:none;}
+.section.active{display:block;}
+
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:var(--space-4);margin-bottom:var(--space-6);}
+.kpi-card{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-lg);padding:var(--space-5);}
+.kpi-label{font-size:var(--text-xs);color:var(--color-text-muted);text-transform:uppercase;margin-bottom:var(--space-1);}
+.kpi-value{font-size:var(--text-lg);font-weight:700;}
+
+.card{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-lg);margin-bottom:var(--space-6);overflow:hidden;}
+.card-header{padding:var(--space-4) var(--space-6);border-bottom:1px solid var(--color-divider);display:flex;justify-content:space-between;align-items:center;}
+.card-title{font-weight:600;}
+.card-body{padding:var(--space-6);}
+
+.data-table th{text-align:left;padding:var(--space-3) var(--space-6);font-size:var(--text-xs);color:var(--color-text-faint);text-transform:uppercase;border-bottom:1px solid var(--color-divider);}
+.data-table td{padding:var(--space-3) var(--space-6);border-bottom:1px solid var(--color-divider);font-size:var(--text-sm);}
+
+.field{margin-bottom:var(--space-4);display:flex;flex-direction:column;gap:var(--space-2);}
+.field label{font-size:var(--text-xs);font-weight:600;color:var(--color-text-muted);text-transform:uppercase;}
+.field input,.field select{background:var(--color-bg);border:1px solid var(--color-border);padding:var(--space-2) var(--space-3);border-radius:var(--radius-md);}
+.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-6);}
+
+.toast-area{position:fixed;bottom:var(--space-6);right:var(--space-6);z-index:100;}
+.toast{background:var(--color-surface-2);border:1px solid var(--color-border);padding:var(--space-3) var(--space-6);border-radius:var(--radius-lg);margin-top:var(--space-2);box-shadow:var(--shadow-md);display:flex;align-items:center;gap:var(--space-3);}
+
+</style>
+</head>
+<body>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="sidebar-logo">
+      <div class="logo-name">PolyArb Bot</div>
+    </div>
+    <div class="sidebar-section-label">Menu</div>
+    <div class="nav-item active" onclick="showSection('overview',this)">Overview</div>
+    <div class="nav-item" onclick="showSection('opportunities',this)">Opportunità</div>
+    <div class="nav-item" onclick="showSection('settings',this)">Impostazioni</div>
+    <div class="nav-item" onclick="showSection('logs',this)">Log</div>
+  </aside>
+
+  <header class="header">
+    <div class="page-title" id="pageTitle">Overview</div>
+    <div class="header-right">
+      <button class="btn btn-success" id="btnScanner" onclick="toggleScanner()">Start Scanner</button>
+      <div class="controls-sep"></div>
+      <button class="btn btn-ghost" id="btnArm" onclick="toggleArm()">Disarmed</button>
+      <button class="btn btn-danger" onclick="cancelAll()">Cancel All</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- OVERVIEW -->
+    <section class="section active" id="sec-overview">
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Wallet</div><div class="kpi-value" id="kpiWallet">$0.00</div></div>
+        <div class="kpi-card"><div class="kpi-label">Locked</div><div class="kpi-value" id="kpiLocked">$0.00</div></div>
+        <div class="kpi-card"><div class="kpi-label">Daily P&L</div><div class="kpi-value" id="kpiProfit">$0.00</div></div>
+        <div class="kpi-card"><div class="kpi-label">Scansioni</div><div class="kpi-value" id="kpiOpps">0</div></div>
+      </div>
+      <div class="card">
+        <div class="card-header"><div class="card-title">Ultime Opportunità</div></div>
+        <table class="data-table">
+          <thead><tr><th>Mercato</th><th>Bundle</th><th>Edge Netto</th><th>Depth</th><th>Azioni</th></tr></thead>
+          <tbody id="overviewOppTable"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="section" id="sec-settings">
+      <div class="card">
+        <div class="card-header"><div class="card-title">Filtri e Parametri</div><button class="btn btn-primary" onclick="saveSettings()">Salva</button></div>
+        <div class="card-body">
+          <div class="settings-grid">
+            <div class="field"><label>Edge Netto Minimo (%)</label><input type="number" id="set_min_edge_net" step="0.1"></div>
+            <div class="field"><label>Edge Lordo Minimo (%)</label><input type="number" id="set_min_edge_gross" step="0.1"></div>
+            <div class="field"><label>Trade Size (USDC)</label><input type="number" id="set_trade_size_usdc"></div>
+            <div class="field"><label>Volume Minimo (USD)</label><input type="number" id="set_min_market_volume"></div>
+            <div class="field"><label>Min Time to Resolution (ore)</label><input type="number" id="set_min_time_to_resolution"></div>
+            <div class="field"><label>Max Markets per Scan</label><input type="number" id="set_max_markets_per_scan"></div>
+            <div class="field"><label>Modalità Bot</label>
+              <select id="set_bot_mode">
+                <option value="monitor">Monitor Only</option>
+                <option value="semi_auto">Semi-Auto</option>
+                <option value="auto">Auto</option>
+              </select>
+            </div>
+            <div class="field"><label>Daily Loss Limit (USDC)</label><input type="number" id="set_daily_loss_limit"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OPPORTUNITIES -->
+    <section class="section" id="sec-opportunities">
+      <div class="card">
+        <table class="data-table">
+          <thead><tr><th>Mercato</th><th>Ask YES</th><th>Ask NO</th><th>Edge Netto</th><th>Depth</th><th>Azioni</th></tr></thead>
+          <tbody id="oppTable"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- LOGS -->
+    <section class="section" id="sec-logs">
+      <div class="card"><div class="card-body" id="logList" style="font-family:monospace; font-size:12px; height:400px; overflow-y:auto;"></div></div>
+    </section>
+  </main>
+</div>
+
+<div class="toast-area" id="toastArea"></div>
+
+<script>
+async function fetchData() {
+  try {
+    const [s, opps, logs] = await Promise.all([
+      fetch('/status/').then(r => r.json()),
+      fetch('/opportunities/').then(r => r.json()),
+      fetch('/logs/').then(r => r.json())
+    ]);
+    renderStatus(s);
+    renderOpportunities(opps);
+    renderLogs(logs);
+  } catch(e) {}
+}
+
+function renderStatus(s) {
+  document.getElementById('kpiWallet').textContent = '$' + (s.wallet_balance || 0).toFixed(2);
+  document.getElementById('kpiLocked').textContent = '$' + (s.capital_locked || 0).toFixed(2);
+  document.getElementById('kpiProfit').textContent = (s.daily_pnl >= 0 ? '+' : '') + '$' + (s.daily_pnl || 0).toFixed(2);
+  document.getElementById('kpiOpps').textContent = s.scan_count_today || 0;
+
+  const btnScanner = document.getElementById('btnScanner');
+  btnScanner.textContent = s.running ? 'Stop Scanner' : 'Start Scanner';
+  btnScanner.className = s.running ? 'btn btn-danger' : 'btn btn-success';
+
+  const btnArm = document.getElementById('btnArm');
+  btnArm.textContent = s.armed ? 'Armed' : 'Disarmed';
+  btnArm.className = s.armed ? 'btn btn-success' : 'btn btn-ghost';
+}
+
+function renderOpportunities(opps) {
+  const active = opps.filter(o => o.status === 'detected');
+  const rows = active.map(o => `
+    <tr>
+      <td>${o.market_id}</td>
+      <td>$${o.best_ask_yes.toFixed(3)}</td>
+      <td>$${o.best_ask_no.toFixed(3)}</td>
+      <td style="color:var(--color-success)">+${(o.edge_net*100).toFixed(2)}%</td>
+      <td>$${(o.depth_yes + o.depth_no).toFixed(0)}</td>
+      <td><button class="btn btn-primary" onclick="approveOpp('${o.id}')" style="padding:2px 8px">Approve</button></td>
+    </tr>
+  `).join('');
+  document.getElementById('oppTable').innerHTML = rows;
+  document.getElementById('overviewOppTable').innerHTML = rows;
+}
+
+function renderLogs(logs) {
+  document.getElementById('logList').innerHTML = logs.map(l => `<div>[${l.created_at.split('T')[1].split('.')[0]}] ${l.level}: ${l.message}</div>`).join('');
+}
+
+async function toggleScanner() {
+  const s = await fetch('/status/').then(r => r.json());
+  await fetch(s.running ? '/bot/stop' : '/bot/start', {method:'POST'});
+  showToast(s.running ? 'Scanner fermato' : 'Scanner avviato');
+  fetchData();
+}
+
+async function toggleArm() {
+  const s = await fetch('/status/').then(r => r.json());
+  await fetch(s.armed ? '/bot/disarm' : '/bot/arm', {method:'POST'});
+  showToast(s.armed ? 'Bot disarmato' : 'Bot armato!');
+  fetchData();
+}
+
+async function approveOpp(id) {
+  await fetch(`/opportunities/${id}/approve`, {method:'POST'});
+  showToast('Ordine inviato!');
+  fetchData();
+}
+
+async function cancelAll() {
+  await fetch('/orders/cancel-all', {method:'POST'});
+  showToast('Ordini cancellati');
+}
+
+async function saveSettings() {
+  const payload = {
+    min_edge_net: document.getElementById('set_min_edge_net').value / 100,
+    min_edge_gross: document.getElementById('set_min_edge_gross').value / 100,
+    trade_size_usdc: document.getElementById('set_trade_size_usdc').value,
+    min_market_volume: document.getElementById('set_min_market_volume').value,
+    min_time_to_resolution: document.getElementById('set_min_time_to_resolution').value,
+    max_markets_per_scan: document.getElementById('set_max_markets_per_scan').value,
+    bot_mode: document.getElementById('set_bot_mode').value,
+    daily_loss_limit: document.getElementById('set_daily_loss_limit').value,
+  };
+  await fetch('/settings/', {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  showToast('Impostazioni salvate!');
+}
+
+async function loadSettings() {
+  const data = await fetch('/settings/').then(r => r.json());
+  document.getElementById('set_min_edge_net').value = (data.min_edge_net * 100).toFixed(1);
+  document.getElementById('set_min_edge_gross').value = (data.min_edge_gross * 100).toFixed(1);
+  document.getElementById('set_trade_size_usdc').value = data.trade_size_usdc;
+  document.getElementById('set_min_market_volume').value = data.min_market_volume;
+  document.getElementById('set_min_time_to_resolution').value = data.min_time_to_resolution;
+  document.getElementById('set_max_markets_per_scan').value = data.max_markets_per_scan;
+  document.getElementById('set_bot_mode').value = data.bot_mode || 'semi_auto';
+  document.getElementById('set_daily_loss_limit').value = data.daily_loss_limit;
+}
+
+function showSection(id, el) {
+  document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+  document.getElementById('sec-' + id).classList.add('active');
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('pageTitle').textContent = id.toUpperCase();
+}
+
+function showToast(msg) {
+  const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg;
+  document.getElementById('toastArea').appendChild(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
+setInterval(fetchData, 3000);
+fetchData();
+loadSettings();
+</script>
+</body>
+</html>
