@@ -264,9 +264,15 @@ async def scanner_job():
                     except Exception as e:
                         logger.error("Failed to send failure alert: %s", e)
 
-        create_log(db, "INFO", "scanner",
-                   f"Scanned {len(markets)} markets, found {len(ranked)} opportunities")
-        logger.info("Scanner cycle: %d markets, %d opportunities", len(markets), len(ranked))
+        # Only persist a scan summary when something actionable happened.
+        # A per-cycle "Scanned N markets, found 0" row every few seconds is
+        # pure noise and, on the hot DB, still churns tmpfs for nothing.
+        if ranked:
+            create_log(db, "INFO", "scanner",
+                       f"Scanned {len(markets)} markets, found {len(ranked)} opportunities")
+            logger.info("Scanner cycle: %d markets, %d opportunities", len(markets), len(ranked))
+        else:
+            logger.debug("Scanner cycle: %d markets, 0 opportunities", len(markets))
 
     except Exception as e:
         logger.error("Scanner error: %s", e)
