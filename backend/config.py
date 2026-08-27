@@ -23,7 +23,19 @@ class Settings(BaseSettings):
     telegram_admin_chat_id: Optional[str] = None
 
     # Database
+    #
+    # Two-database split (see docs/tmpfs-setup.md):
+    #   - cold DB: Position, Order, Setting -> SD card, WAL mode, durable.
+    #   - hot DB:  Log, Opportunity, Market -> tmpfs / RAM, disposable.
+    #
+    # `database_url` is kept for backward compatibility: if `cold_database_url`
+    # is not set it is used as the cold DB URL, so existing installs need no
+    # migration.
     database_url: str = "sqlite:///./db/app.db"
+    cold_database_url: Optional[str] = None
+    # Empty -> auto-resolved in backend.database:
+    #   sqlite:////dev/shm/arb_bot/hot.db when /dev/shm exists, else ./db/hot.db
+    hot_database_url: Optional[str] = None
 
     # Operational params
     min_edge_net: float = 0.005
