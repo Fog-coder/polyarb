@@ -5,9 +5,6 @@ on cold, durability off on hot), the per-model session bind map, and the
 table separation used by init_db().
 """
 
-import pytest
-from sqlalchemy import MetaData
-
 from backend import database as db_mod
 from backend.database import (
     COLD_TABLES,
@@ -103,11 +100,18 @@ def test_init_db_creates_disjoint_schemas(tmp_path):
     Base.metadata.create_all(bind=hot_engine, tables=hot_tables)
     Base.metadata.create_all(bind=cold_engine, tables=cold_tables)
 
-    hot_meta = MetaData()
-    hot_meta.reflect(bind=hot_engine)
-    cold_meta = MetaData()
-    cold_meta.reflect(bind=cold_engine)
+    # Read table names directly from sqlite_master instead of MetaData.reflect():
+    # reflect() tries to resolve every FK it sees (orders.opportunity_id ->
+    # opportunities.id), and that FK intentionally crosses the hot/cold split,
+    # so a full reflect() on the cold engine alone fails to resolve it even
+    # though the actual app never reflects schemas at runtime.
+    def _table_names(engine):
+        with engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        return {r[0] for r in rows}
 
-    assert set(hot_meta.tables) == HOT_TABLES
-    assert set(cold_meta.tables) == COLD_TABLES
+    assert _table_names(hot_engine) == HOT_TABLES
+    assert _table_names(cold_engine) == COLD_TABLES
     assert HOT_TABLES.isdisjoint(COLD_TABLES)
