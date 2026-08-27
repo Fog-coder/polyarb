@@ -12,6 +12,10 @@ db/app.db
 db/*.db
 db/*.sqlite
 db/*.sqlite3
+# Hot DB fallback + WAL sidecars when tmpfs is unavailable
+db/hot.db*
+*.db-wal
+*.db-shm
 
 # Python
 __pycache__/
