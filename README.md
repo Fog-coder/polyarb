@@ -34,6 +34,17 @@ Bot di arbitraggio intramarket per Polymarket (L2 Polygon).
    python run_all.py
    ```
 
+## 💾 Persistenza (importante per Raspberry Pi)
+
+Il database è diviso in due per allungare la vita della SD card:
+
+- **cold** (`Position`, `Order`, `Setting`) — resta su SD in SQLite WAL mode.
+- **hot** (`Log`, `Opportunity`, `Market`) — vive su tmpfs/RAM e si azzera al reboot (previsto).
+
+`COLD_DATABASE_URL` ha come default lo stesso path storico di `DATABASE_URL`,
+quindi gli installi esistenti non richiedono migrazione. Dettagli, setup della
+tmpfs e riga di `/etc/fstab` opzionale: vedi [`docs/tmpfs-setup.md`](docs/tmpfs-setup.md).
+
 ## 📂 Struttura del Progetto
 - `bot/`: Core logic, scanner ed execution engine.
 - `backend/`: API FastAPI e gestione dello stato.
