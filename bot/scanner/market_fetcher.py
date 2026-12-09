@@ -16,7 +16,7 @@ class MarketFetcher:
                 "active": "true",
                 "closed": "false",
                 "limit": self.max_markets,
-                "order": "volume",
+                "order": "volumeNum",  # "volume" is a string field and sorts lexicographically
                 "ascending": "false"
             }
             async with httpx.AsyncClient() as client:

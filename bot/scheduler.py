@@ -1,275 +1,222 @@
-import logging
 import asyncio
+import datetime
+import logging
+import time
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy.orm import Session
+
 from backend.config import settings
 from backend.core.bot_state import bot_state
+from backend.database import SessionLocal
+from backend.models.market import Market
+from backend.models.opportunity import Opportunity
+from backend.repositories.log_repo import create_log
+from backend.repositories.opportunity_repo import create_opportunity
+from bot.execution_engine.trade_service import execute_opportunity, format_execution_message
+from bot.opportunity_engine.blacklist import BlacklistManager
+from bot.opportunity_engine.filter import apply_filters, parse_token_ids
+from bot.opportunity_engine.ranker import rank_opportunities
+from bot.scanner.book_utils import best_price, depth_at_price
+from bot.scanner.edge_calculator import bundle_shares, evaluate_opportunity
 from bot.scanner.market_fetcher import MarketFetcher
 from bot.scanner.orderbook_reader import OrderBookReader
-from bot.scanner.edge_calculator import calc_edge, check_depth, evaluate_opportunity
-from bot.opportunity_engine.filter import apply_filters
-from bot.opportunity_engine.ranker import rank_opportunities
-from bot.opportunity_engine.blacklist import BlacklistManager
-from backend.repositories.opportunity_repo import create_opportunity, update_status
-from backend.repositories.log_repo import create_log
-from sqlalchemy.orm import Session
-from backend.database import SessionLocal
-from bot.execution_engine.order_manager import OrderManager
-from bot.execution_engine.bundle_executor import BundleExecutor
 from tg_bot.handlers.alerts import send_alert
 
 logger = logging.getLogger(__name__)
 
-scheduler = AsyncIOScheduler(daemon=True)
+scheduler = AsyncIOScheduler()
 blacklist_mgr = BlacklistManager()
 alert_cache = {}  # {market_id: last_alert_time}
+ALERT_THROTTLE_SECONDS = 1800
+
+
+def market_fee_params(market: dict) -> tuple[float, float]:
+    """(rate, exponent) of the market's taker fee, from Gamma's feeSchedule."""
+    if not market.get("feesEnabled"):
+        return 0.0, 1.0
+    schedule = market.get("feeSchedule") or {}
+    try:
+        return float(schedule.get("rate") or 0.0), float(schedule.get("exponent") or 1.0)
+    except (TypeError, ValueError):
+        return 0.0, 1.0
+
+
+def _tick_size(market: dict) -> str:
+    tick = market.get("orderPriceMinTickSize")
+    return format(float(tick), "g") if tick else "0.01"
+
+
+def analyze_market(market: dict, books: dict) -> dict | None:
+    """Return an opportunity dict if YES ask + NO ask + fees < 1 with enough depth, else None."""
+    tokens = parse_token_ids(market)
+    if not tokens:
+        return None
+    yes_id, no_id = tokens
+    yes_asks = books.get(yes_id, {}).get("asks", [])
+    no_asks = books.get(no_id, {}).get("asks", [])
+    yes_ask, no_ask = best_price(yes_asks), best_price(no_asks)
+    if yes_ask is None or no_ask is None:
+        return None
+
+    fee_rate, fee_exponent = market_fee_params(market)
+    edge = evaluate_opportunity(
+        yes_ask, no_ask, settings.min_edge_gross, settings.min_edge_net,
+        fee_rate=fee_rate, fee_exponent=fee_exponent, slippage_buffer=settings.slippage_buffer,
+    )
+    if not edge:
+        return None
+
+    shares = bundle_shares(settings.trade_size_usdc, yes_ask, no_ask, edge["fees_per_bundle"])
+    min_size = float(market.get("orderMinSize") or 0)
+    if shares <= 0 or shares < min_size:
+        return None
+
+    depth_yes = depth_at_price(yes_asks, yes_ask)
+    depth_no = depth_at_price(no_asks, no_ask)
+    if depth_yes < shares or depth_no < shares:
+        return None
+
+    return {
+        "market_id": str(market["id"]),
+        "token_yes_id": yes_id,
+        "token_no_id": no_id,
+        "yes_ask": yes_ask,
+        "no_ask": no_ask,
+        "edge_gross": edge["edge_gross"],
+        "edge_net": edge["edge_net"],
+        "bundle_cost": edge["bundle_cost"],
+        "shares": shares,
+        "depth_yes": depth_yes,
+        "depth_no": depth_no,
+        "fee_rate": fee_rate,
+        "fee_exponent": fee_exponent,
+        "tick_size": _tick_size(market),
+        "neg_risk": bool(market.get("negRisk", False)),
+    }
+
+
+def _upsert_markets(db: Session, markets: list) -> None:
+    for m in markets:
+        market = db.query(Market).filter(Market.id == str(m["id"])).first()
+        volume = float(m.get("volumeNum") or m.get("volume") or 0)
+        if not market:
+            db.add(Market(
+                id=str(m["id"]),
+                title=m.get("question", "Unknown Market"),
+                status="active",
+                volume=volume,
+                created_at=datetime.datetime.utcnow(),
+            ))
+        else:
+            market.title = m.get("question", market.title)
+            market.volume = volume
+    db.commit()
+
+
+async def _send_detection_alert(db: Session, opp: Opportunity, shares: float) -> None:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    now_ts = time.time()
+    if now_ts - alert_cache.get(opp.market_id, 0) < ALERT_THROTTLE_SECONDS:
+        return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Approve", callback_data=f"approve_{opp.id}"),
+        InlineKeyboardButton("⏩ Skip", callback_data=f"skip_{opp.id}"),
+    ]])
+    sim = " [SIM]" if settings.simulation else ""
+    text = (
+        f"🎯 <b>Opportunity detected</b>{sim}\n\n"
+        f"📈 <b>Market:</b> <code>{opp.market_id}</code>\n"
+        f"💰 <b>Net edge:</b> <code>+{opp.edge_net * 100:.2f}%</code>\n"
+        f"⚖️ <b>Asks (Y/N):</b> <code>${opp.best_ask_yes:.3f} / ${opp.best_ask_no:.3f}</code>\n"
+        f"📦 <b>Bundle cost:</b> <code>${opp.bundle_cost:.3f}</code>\n"
+        f"🚀 <b>Size:</b> <code>{shares} shares per leg</code>\n"
+        f"🌊 <b>Depth (Y/N):</b> <code>{opp.depth_yes:.0f} / {opp.depth_no:.0f} shares</code>\n\n"
+        f"<i>Approve sends both legs at once.</i>"
+    )
+    try:
+        msg = await send_alert(text, reply_markup=keyboard)
+        if msg:
+            opp.telegram_message_id = msg.message_id
+            db.commit()
+        alert_cache[opp.market_id] = now_ts
+    except Exception as e:
+        logger.error("Failed to send detection alert: %s", e)
+
 
 async def scanner_job():
     bot_state.reset_daily_if_needed()
     db: Session = SessionLocal()
     try:
-        bot_state.last_scan_at = __import__('datetime').datetime.utcnow()
+        bot_state.last_scan_at = datetime.datetime.utcnow()
         bot_state.scan_count_today += 1
+        bot_state.sync_from_db(db)
 
-        fetcher = MarketFetcher(max_markets=settings.max_markets_per_scan)
-        reader = OrderBookReader()
-
-        markets = await fetcher.fetch_active_markets()
-        
-        # Upsert markets into DB
-        for m in markets:
-            from backend.models.market import Market
-            market = db.query(Market).filter(Market.id == m["id"]).first()
-            if not market:
-                market = Market(
-                    id=m["id"],
-                    title=m.get("question", "Unknown Market"),
-                    status="active",
-                    volume=float(m.get("volume", 0)),
-                    created_at=__import__('datetime').datetime.utcnow()
-                )
-                db.add(market)
-            else:
-                market.title = m.get("question", market.title)
-                market.volume = float(m.get("volume", market.volume))
-        db.commit()
+        markets = await MarketFetcher(max_markets=settings.max_markets_per_scan).fetch_active_markets()
+        _upsert_markets(db, markets)
 
         filtered = apply_filters(
-            markets, settings.min_market_volume_usd,
-            blacklist_mgr.get_all()
+            markets, settings.min_market_volume_usd, blacklist_mgr.get_all(),
+            min_hours_to_resolution=settings.min_time_to_resolution_hours,
         )
 
-        # Parallel analysis of filtered markets
-        
-        # 1. Collect all token IDs for batch fetching
-        all_token_ids = []
-        market_tokens = {}  # {market_id: (yes_id, no_id)}
+        token_ids = [tid for m in filtered for tid in parse_token_ids(m)]
+        books = await OrderBookReader().get_batch_books(token_ids)
+
+        opportunities = []
         for m in filtered:
-            raw = m.get("clobTokenIds")
-            if raw:
-                try:
-                    tids = json.loads(raw) if isinstance(raw, str) else raw
-                    if isinstance(tids, list) and len(tids) >= 2:
-                        all_token_ids.extend([tids[0], tids[1]])
-                        market_tokens[m["id"]] = (tids[0], tids[1])
-                except:
-                    continue
-
-        # 2. Fetch all order books in batch (very efficient)
-        all_asks = await reader.get_batch_books(all_token_ids)
-
-        # 3. Analyze markets using pre-fetched data
-        async def analyze_market(m):
             try:
-                tids = market_tokens.get(m["id"])
-                if not tids:
-                    return None
-                
-                yes_id, no_id = tids
-                yes_asks = all_asks.get(yes_id, [])
-                no_asks = all_asks.get(no_id, [])
-
-                def get_best_price(asks):
-                    if not asks: return None
-                    return float(asks[0].get("price", 0)) if isinstance(asks[0], dict) else float(getattr(asks[0], "price", 0))
-
-                yes_ask = get_best_price(yes_asks)
-                no_ask = get_best_price(no_asks)
-
-                if yes_ask is None or no_ask is None:
-                    return None
-                
-                edge = evaluate_opportunity(
-                    yes_ask, no_ask,
-                    settings.min_edge_gross, settings.min_edge_net
-                )
-                if not edge:
-                    return None
-                
-                # Check depth using pre-fetched asks
-                def calculate_depth(asks, max_price):
-                    depth = 0.0
-                    for ask in asks:
-                        price = float(ask.get("price", 0)) if isinstance(ask, dict) else float(getattr(ask, "price", 0))
-                        size = float(ask.get("size", 0)) if isinstance(ask, dict) else float(getattr(ask, "size", 0))
-                        if price <= max_price:
-                            depth += size
-                        else:
-                            break
-                    return depth
-
-                depth_yes = calculate_depth(yes_asks, yes_ask)
-                depth_no = calculate_depth(no_asks, no_ask)
-                
-                tokens_needed_yes = settings.trade_size_usdc / yes_ask
-                tokens_needed_no = settings.trade_size_usdc / no_ask
-                
-                if depth_yes < tokens_needed_yes or depth_no < tokens_needed_no:
-                    return None
-                
-                return {
-                    "market_id": m["id"],
-                    "token_yes_id": yes_id,
-                    "token_no_id": no_id,
-                    "yes_ask": yes_ask,
-                    "no_ask": no_ask,
-                    "edge_gross": edge["edge_gross"],
-                    "edge_net": edge["edge_net"],
-                    "bundle_cost": edge["bundle_cost"],
-                    "best_ask_yes": yes_ask,
-                    "best_ask_no": no_ask,
-                    "depth_yes": depth_yes,
-                    "depth_no": depth_no,
-                }
+                opp = analyze_market(m, books)
             except Exception as e:
-                logger.error(f"Error analyzing market {m.get('id')}: {e}")
-                return None
-
-        tasks = [analyze_market(m) for m in filtered]
-        results = await asyncio.gather(*tasks)
-        opportunities = [r for r in results if r is not None]
+                logger.error("Error analyzing market %s: %s", m.get("id"), e)
+                opp = None
+            if opp:
+                opportunities.append(opp)
 
         ranked = rank_opportunities(opportunities)
         for opp_data in ranked[:5]:
-            from backend.models.opportunity import Opportunity
-            import datetime
-            opp = Opportunity(
-                id=f"{opp_data['market_id']}_{int(datetime.datetime.utcnow().timestamp())}",
+            now = datetime.datetime.utcnow()
+            opp = create_opportunity(db, Opportunity(
+                id=f"{opp_data['market_id']}_{int(now.timestamp() * 1000)}",
                 market_id=opp_data["market_id"],
                 edge_gross=opp_data["edge_gross"],
                 edge_net=opp_data["edge_net"],
                 bundle_cost=opp_data["bundle_cost"],
-                best_ask_yes=opp_data["best_ask_yes"],
-                best_ask_no=opp_data["best_ask_no"],
-                token_yes_id=opp_data.get("token_yes_id"),
-                token_no_id=opp_data.get("token_no_id"),
+                best_ask_yes=opp_data["yes_ask"],
+                best_ask_no=opp_data["no_ask"],
+                token_yes_id=opp_data["token_yes_id"],
+                token_no_id=opp_data["token_no_id"],
                 depth_yes=opp_data["depth_yes"],
                 depth_no=opp_data["depth_no"],
-                detected_at=datetime.datetime.utcnow(),
-                status="detected"
-            )
-            create_opportunity(db, opp)
+                fee_rate=opp_data["fee_rate"],
+                fee_exponent=opp_data["fee_exponent"],
+                tick_size=opp_data["tick_size"],
+                neg_risk=opp_data["neg_risk"],
+                detected_at=now,
+                status="detected",
+            ))
 
-            # Alert via Telegram for detection (if not auto-executing and not throttled)
-            if bot_state.mode != "auto" and not settings.simulation:
-                import time
-                now_ts = time.time()
-                last_alert = alert_cache.get(opp.market_id, 0)
-                
-                if now_ts - last_alert > 1800:  # 30 minutes throttle
-                    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-                    keyboard = [
-                        [
-                            InlineKeyboardButton("✅ Approve", callback_data=f"approve_{opp.id}"),
-                            InlineKeyboardButton("⏩ Skip", callback_data=f"skip_{opp.id}")
-                        ]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    
-                    detect_msg = (
-                        f"🎯 <b>Opportunità Rilevata!</b>\n\n"
-                        f"📈 <b>Market:</b> <code>{opp.market_id}</code>\n"
-                        f"💰 <b>Edge Netto:</b> <pre>+{opp.edge_net*100:.2f}%</pre>\n"
-                        f"⚖️ <b>Prices (Y/N):</b> <code>${opp.best_ask_yes:.3f} / ${opp.best_ask_no:.3f}</code>\n"
-                        f"📦 <b>Bundle Cost:</b> <code>${opp.bundle_cost:.3f}</code>\n"
-                        f"🚀 <b>Trade Size:</b> <code>{settings.trade_size_usdc} USDC</code>\n"
-                        f"🌊 <b>Depth (Y/N):</b> <code>${opp.depth_yes:.0f} / ${opp.depth_no:.0f}</code>\n\n"
-                        f"<i>Clicca su Approve per avviare l'esecuzione dei due leg.</i>"
-                    )
-                    try:
-                        msg = await send_alert(detect_msg, reply_markup=reply_markup)
-                        if msg:
-                            opp.telegram_message_id = msg.message_id
-                            db.commit()
-                        alert_cache[opp.market_id] = now_ts
-                    except Exception as e:
-                        logger.error("Failed to send detection alert: %s", e)
-
-            # Auto-execute in auto mode (only if ARMED)
             if bot_state.mode == "auto" and bot_state.armed:
-                from bot.execution_engine.bundle_executor import BundleExecutor
-                om = OrderManager.from_settings(settings)
-                executor = BundleExecutor(om, leg1_timeout=settings.leg1_timeout_seconds)
-                opp_data["size"] = settings.trade_size_usdc
-                result = executor.execute_bundle(opp_data)
-                
-                # Update bot state
-                if result['status'] == 'bundle_complete':
-                    bot_state.open_orders += 2
-                    bot_state.capital_locked += (opp_data["yes_ask"] + opp_data["no_ask"]) * opp_data["size"]
-                    
-                    # Create a Position record
-                    from backend.models.position import Position
-                    pos = Position(
-                        id=f"pos_{opp.id}",
-                        market_id=opp.market_id,
-                        size_yes=float(opp_data["size"]) / opp_data["yes_ask"] if opp_data["yes_ask"] else 0,
-                        size_no=float(opp_data["size"]) / opp_data["no_ask"] if opp_data["no_ask"] else 0,
-                        avg_cost=opp.bundle_cost,
-                        payout_expected=float(opp_data["size"]) * 2,
-                        status="open",
-                        created_at=datetime.datetime.utcnow()
-                    )
-                    db.add(pos)
-                    db.commit()
-
-                    # Notify via Telegram
-                    leg1 = result.get("leg1", {})
-                    leg2 = result.get("leg2", {})
-                    sim_tag = " [SIM]" if settings.simulation else ""
-                    
-                    alert_msg = (
-                        f"✅ <b>Arbitrage Executed!</b>{sim_tag}\n\n"
-                        f"📈 <b>Market:</b> <code>{opp.market_id}</code>\n"
-                        f"💰 <b>Edge:</b> <code>{opp.edge_net*100:.2f}%</code>\n\n"
-                        f"<b>Leg 1 (YES):</b>\n"
-                        f"🔹 Price: <code>${float(leg1.get('price', 0)):.3f}</code>\n"
-                        f"🔹 Size: <code>{leg1.get('size')}</code>\n\n"
-                        f"<b>Leg 2 (NO):</b>\n"
-                        f"🔹 Price: <code>${float(leg2.get('price', 0)):.3f}</code>\n"
-                        f"🔹 Size: <code>{leg2.get('size')}</code>\n\n"
-                        f"🚀 Status: <b>{result['status']}</b>"
-                    )
+                result = await execute_opportunity(opp.id, source="auto")
+                if result["status"] in ("bundle_complete", "partial_fill", "no_fill"):
                     try:
-                        await send_alert(alert_msg)
+                        await send_alert(format_execution_message(result))
                     except Exception as e:
                         logger.error("Failed to send execution alert: %s", e)
-                    
-                    extra_msg = f"Auto-executed {opp.id}: {result['status']}"
-                    create_log(db, "INFO", "execution", extra_msg)
-                else:
-                    create_log(db, "WARNING", "execution", f"Execution failed for {opp.id}: {result['status']}")
-                    try:
-                        await send_alert(f"⚠️ <b>Execution Alert</b>\nFailed to execute {opp.id}: <code>{result['status']}</code>")
-                    except Exception as e:
-                        logger.error("Failed to send failure alert: %s", e)
+                if not bot_state.armed:
+                    break  # circuit breaker tripped: stop trading this cycle
+            elif bot_state.mode != "monitor":
+                await _send_detection_alert(db, opp, opp_data["shares"])
 
         create_log(db, "INFO", "scanner",
-                   f"Scanned {len(markets)} markets, found {len(ranked)} opportunities")
-        logger.info("Scanner cycle: %d markets, %d opportunities", len(markets), len(ranked))
+                   f"Scanned {len(markets)} markets ({len(filtered)} eligible), found {len(ranked)} opportunities")
+        logger.info("Scanner cycle: %d markets, %d eligible, %d opportunities",
+                    len(markets), len(filtered), len(ranked))
 
     except Exception as e:
-        logger.error("Scanner error: %s", e)
+        logger.exception("Scanner error")
         create_log(db, "ERROR", "scanner", str(e))
     finally:
         db.close()
