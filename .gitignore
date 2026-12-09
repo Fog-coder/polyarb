@@ -1,17 +1,29 @@
 # Secrets & credentials
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.env
 credentials.json
 service-account*.json
 *.key
 *.pem
+*.p12
+*.pfx
+keystore*.json
+wallet*.json
+*.session
 
 # Database
 db/app.db
 db/*.db
 db/*.sqlite
 db/*.sqlite3
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Python
 __pycache__/

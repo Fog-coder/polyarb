@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     telegram_bot_token: Optional[str] = None
     telegram_admin_chat_id: Optional[str] = None
 
+    # API server (localhost by default: the API has no auth, don't expose it)
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
+
     # Database
     database_url: str = "sqlite:///./db/app.db"
 
