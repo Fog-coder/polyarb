@@ -22,31 +22,32 @@ Normally the best asks on the two sides add up to slightly more than $1.00. Some
 | NO | $0.50 |
 | **Bundle cost** | **$0.97** |
 
-Buying one of each costs $0.97 and is guaranteed to return $1.00 at resolution:
+Buying one of each costs $0.97 and is guaranteed to return $1.00 at resolution. Before calling that a profit, PolyArb subtracts the costs of actually taking those asks:
 
 ```
-edge_gross = 1.00 - (ask_yes + ask_no)            = 0.030
-edge_net   = edge_gross - fee_rate - slippage_buf  = 0.030 - 0.002 - 0.003 = 0.025
+edge_gross = 1.00 - (ask_yes + ask_no)                     = 0.030
+taker_fee  = rate * (p * (1 - p)) ** exponent   per share, per leg (from the market's fee schedule)
+edge_net   = edge_gross - fee_yes - fee_no - slippage_buffer
 ```
 
-PolyArb only acts when both the gross and the net edge clear configurable thresholds, and when the order book has enough depth at those prices to fill the full trade size on both sides.
+On a fee-free market with the default 0.003 slippage buffer, that is a net edge of 0.027 per bundle. PolyArb only acts when both the gross and the net edge clear configurable thresholds, and when the order book has enough depth at those prices to fill the full trade size on both sides.
 
 ---
 
 ## Features
 
 - **Market scanner.** Pulls active markets from the Gamma API, filters them by volume, end date and a blacklist, then fetches YES/NO order books from the CLOB in batches and evaluates every market concurrently.
-- **Edge calculation net of costs.** Gross edge minus a fee rate and a slippage buffer, plus a depth check so a "profitable" price that only has $3 behind it is ignored.
-- **Bundle execution.** Buys an equal number of YES and NO tokens so the position is fully hedged, using limit orders at the observed asks through [`py-clob-client`](https://github.com/Polymarket/py-clob-client).
+- **Edge calculation net of costs.** Gross edge minus Polymarket's per-market taker fees (read from each market's fee schedule) and a slippage buffer, plus a depth check so a "profitable" price that only has $3 behind it is ignored.
+- **Hedged bundle execution.** Buys the same number of YES and NO shares, sending both legs at once as Fill-Or-Kill orders through Polymarket's CLOB V2 client ([`py-clob-client-v2`](https://pypi.org/project/py-clob-client-v2/)).
 - **Three operating modes.**
   - `monitor`: scan and log only.
   - `semi_auto`: send a Telegram alert with **Approve / Skip** buttons for each opportunity.
   - `auto`: execute automatically, but only while the bot is **armed**.
-- **Risk controls.** Daily loss limit, maximum capital locked, maximum open orders and maximum trades per day. A circuit breaker disarms the bot as soon as one of them is hit.
+- **Risk controls.** Daily loss limit, maximum capital locked, maximum open orders and positions, and maximum trades per day, all checked before every trade. A circuit breaker disarms the bot as soon as one of them is hit, and an unhedged position blocks new trades until you resolve it.
 - **Early exit.** A position monitor checks the best bids on open bundles. If selling both sides now beats the entry cost (after fees and slippage) by a set margin, it exits early and frees the capital instead of waiting for the market to resolve.
 - **Telegram control panel.** Start/stop the scanner, arm/disarm execution, switch mode, cancel all orders and edit key settings from your phone. Only the configured admin chat ID is accepted.
 - **Web dashboard and REST API.** A single-page HTML dashboard served by FastAPI shows status, opportunities, settings and logs.
-- **Simulation mode.** Real market data, fake orders. Every trade is logged and tagged `[SIM]`, and no credentials are needed.
+- **Simulation mode.** Real market data, simulated fills against the live order book. Every trade and alert is tagged `[SIM]`, and no exchange credentials are needed.
 
 ---
 
@@ -64,7 +65,7 @@ flowchart LR
         SCAN[Scanner<br/>fetch, filter, edge, depth]
         RANK[Ranker]
         RISK[Risk manager<br/>circuit breaker]
-        EXEC[Bundle executor]
+        EXEC[Trade service<br/>bundle executor]
         MON[Position monitor<br/>early exit]
     end
 
@@ -92,6 +93,7 @@ flowchart LR
     UI <--> API
     TG <--> STATE
     TG -->|Approve / Skip| EXEC
+    API -->|approve| EXEC
 ```
 
 ### Scan cycle
@@ -103,21 +105,23 @@ Every `SCAN_INTERVAL_SECONDS` the scheduler runs one cycle:
 3. **Read books.** Collect every YES/NO token ID and fetch all order books in batched requests.
 4. **Evaluate** each market in parallel: best asks, gross and net edge, depth at the best price.
 5. **Rank** surviving opportunities by net edge and store the top five.
-6. **Act** according to the mode: log (`monitor`), ask on Telegram (`semi_auto`) or check the risk limits and execute (`auto` + armed).
+6. **Act** according to the mode: log only (`monitor`), send an Approve / Skip alert on Telegram (`semi_auto`), or execute automatically (`auto` + armed).
 
 A second job, the position monitor, runs at half the scan frequency and looks for early-exit opportunities on open positions.
 
 ### Execution
 
-A bundle is two orders on two different order books, so it can never be truly atomic. The executor sizes both legs to the **same number of tokens** (that is what makes the payout a guaranteed $1.00 per pair), places them as limit orders at the observed asks, and tracks each leg through an explicit state machine:
+Every trade goes through a single entry point, `bot/execution_engine/trade_service.py`, whether it was triggered by the scheduler in `auto` mode, by the **Approve** button on Telegram or by the REST API. That keeps the checks and bookkeeping identical everywhere:
 
-```
-detected → approved → leg1_placed → leg1_filled → leg2_placed → leg2_filled → bundle_complete
-                           │                           │
-                           └─ timeout → cancelled      └─ timeout / partial → partial_fill → alert_manual
-```
+1. **Risk checks.** The circuit breaker and pre-trade limits run first (daily loss, capital locked including this trade, open orders, open positions, trades today, no unhedged position outstanding). Executions are serialised, so two bundles can never pass the checks at the same time.
+2. **Sizing.** Both legs get the **same share count** N, sized so that `N × (ask_yes + ask_no + fees)` fits in `TRADE_SIZE_USDC`. Equal shares are what make the payout a guaranteed N at resolution, whichever side wins.
+3. **Parallel Fill-Or-Kill legs.** YES and NO are sent at the same moment as FOK orders. Each leg either fills completely at the quoted price or better, or not at all, so there are no resting orders to babysit.
+4. **Outcome.**
+   - Both filled: a hedged position is stored and the capital is counted as locked.
+   - Both killed: nothing happened, the opportunity is marked as failed.
+   - Only one filled: the position is stored as **`unhedged`**, the bot disarms itself, you get a Telegram alert, and new trades stay blocked until you close or hedge it by hand.
 
-If the first leg does not fill within `LEG1_TIMEOUT_SECONDS`, it is cancelled and nothing else happens. If the second leg fails or only partially fills, the position is flagged and you get a Telegram alert so you can decide whether to hedge or unwind by hand. Execution runs off the event loop, so a slow order never blocks the scanner, Telegram or the API.
+The CLOB client is blocking, so execution runs in a worker thread and never stalls the scanner, Telegram or the API.
 
 ---
 
@@ -126,7 +130,7 @@ If the first leg does not fill within `LEG1_TIMEOUT_SECONDS`, it is cancelled an
 | Layer | Tools |
 |---|---|
 | Language | Python 3.11+ |
-| Exchange | Polymarket Gamma API, CLOB API, `py-clob-client`, `web3` (Polygon) |
+| Exchange | Polymarket Gamma API, CLOB V2 API, `py-clob-client-v2`, `web3` (Polygon) |
 | Scheduling | APScheduler (`AsyncIOScheduler`) |
 | HTTP | `httpx` (async) |
 | API and persistence | FastAPI, Uvicorn, SQLAlchemy 2, SQLite, Pydantic Settings |
@@ -188,7 +192,7 @@ pytest
 
 ## Going live (read this first)
 
-Live trading needs a funded Polymarket account and L2 API credentials.
+Live trading needs a Polymarket account funded with pUSD (the collateral used by CLOB V2) and L2 API credentials.
 
 1. Put your wallet private key and proxy (funder) address in `.env`:
    ```env
@@ -216,11 +220,12 @@ All settings live in `.env` (see [`.env.example`](.env.example)). The most impor
 | `SIMULATION` | `true` | Use fake orders instead of real ones |
 | `BOT_MODE` | `semi_auto` | `monitor`, `semi_auto` or `auto` |
 | `MIN_EDGE_GROSS` | `0.025` | Minimum `1 - (ask_yes + ask_no)` |
-| `MIN_EDGE_NET` | `0.020` | Minimum edge after fees and slippage buffer |
+| `MIN_EDGE_NET` | `0.020` | Minimum edge after taker fees and slippage buffer |
+| `SLIPPAGE_BUFFER` | `0.003` | Extra safety margin per bundle, on top of fees |
 | `MIN_MARKET_VOLUME_USD` | `5000` | Skip thinner markets |
-| `TRADE_SIZE_USDC` | `50` | Approximate USDC committed per bundle |
-| `LEG1_TIMEOUT_SECONDS` | `3` | Cancel the first leg if it has not filled by then |
+| `TRADE_SIZE_USDC` | `50` | Budget per bundle in pUSD, fees included |
 | `MAX_OPEN_ORDERS` | `3` | Risk limit |
+| `MAX_OPEN_POSITIONS` | `5` | Risk limit |
 | `MAX_CAPITAL_LOCKED_USDC` | `500` | Risk limit |
 | `DAILY_LOSS_LIMIT_USDC` | `30` | Risk limit; the circuit breaker disarms the bot when it is hit |
 | `MAX_TRADES_PER_DAY` | `20` | Risk limit |
@@ -238,13 +243,13 @@ Scan interval, minimum net edge, markets per scan and trade size can also be cha
 | Command | What it does |
 |---|---|
 | `/start` | Open the main menu with inline buttons |
-| `/status` | Running state, armed state, mode, open orders, capital locked, daily PnL |
+| `/status` | Running state, armed state, mode, open positions, capital locked, daily PnL, trades today, unhedged warning |
 | `/startbot` / `/stopbot` | Start or stop the background scanner |
 | `/arm` / `/disarm` | Allow or block order execution (scanning continues either way) |
 | `/mode` | Switch between `monitor`, `semi_auto` and `auto` |
 | `/cancelall` | Cancel every open order on the exchange |
 
-In `semi_auto` mode each opportunity arrives as a message with **Approve** and **Skip** buttons.
+In `semi_auto` mode each opportunity arrives as a message with **Approve** and **Skip** buttons (tagged `[SIM]` in simulation). In `monitor` mode nothing is sent; opportunities are only logged.
 
 ---
 
@@ -276,7 +281,7 @@ arb_bot/
 │   ├── scheduler.py            # scan cycle and position-monitor jobs
 │   ├── scanner/                # Gamma market fetcher, CLOB order books, edge math, position monitor
 │   ├── opportunity_engine/     # filters, ranking, blacklist
-│   ├── execution_engine/       # order manager, bundle and exit executors, state machine, partial-fill guard
+│   ├── execution_engine/       # trade service (single entry point), order manager, bundle and exit executors, hedge guard
 │   └── risk/                   # risk limits and circuit breaker
 ├── backend/
 │   ├── main.py                 # FastAPI app, serves the dashboard under /ui
@@ -298,8 +303,8 @@ arb_bot/
 Honest notes, because arbitrage bots are easy to oversell.
 
 - **Opportunities are rare and short-lived.** Polymarket's books are watched by faster, better-capitalised bots. A 2–3% gap on a liquid market usually closes in well under a second. Polling every few seconds over HTTP will miss most of them; a competitive version would need WebSocket feeds and co-located infrastructure.
-- **Legging risk.** The two legs are separate orders. If YES fills and NO does not, you hold an unhedged directional position. Timeouts, cancellation and manual alerts reduce this risk but cannot remove it.
-- **Fees are a parameter, not a lookup.** The fee rate and slippage buffer are fixed values in the edge calculation. Polymarket's fee schedule varies by market and changes over time, so check the current fees before relying on the net edge.
+- **Legging risk.** The two legs are separate orders on separate books. Sending them in parallel as Fill-Or-Kill makes a one-sided fill unlikely, not impossible. When it happens you hold a directional position until you deal with it; the bot stops and alerts you, but it does not unwind for you.
+- **Fees can change.** Taker fees are read from each market's fee schedule and the formula follows Polymarket's current documentation. If Polymarket changes how fees work, the net edge will be wrong until the code is updated.
 - **Capital is locked until resolution** unless an early exit triggers, which can be months for long-dated markets.
 - **Resolution risk.** Payout depends on Polymarket's resolution process. Disputed or ambiguous outcomes are out of the bot's control.
 - **Multi-outcome markets** (negative-risk markets with more than two outcomes) are not handled; the scanner only looks at binary YES/NO pairs.
