@@ -119,7 +119,7 @@ Every trade goes through a single entry point, `bot/execution_engine/trade_servi
 4. **Outcome.**
    - Both filled: a hedged position is stored and the capital is counted as locked.
    - Both killed: nothing happened, the opportunity is marked as failed.
-   - Only one filled: the position is stored as **`unhedged`**, the bot disarms itself, you get a Telegram alert, and new trades stay blocked until you close or hedge it by hand.
+   - Only one filled: the position is stored as **`unhedged`**, the bot disarms itself, you get a Telegram alert, and new trades stay blocked until you close or hedge it by hand and mark it handled with `/resolve`.
 
 The CLOB client is blocking, so execution runs in a worker thread and never stalls the scanner, Telegram or the API.
 
@@ -248,6 +248,7 @@ Scan interval, minimum net edge, markets per scan and trade size can also be cha
 | `/arm` / `/disarm` | Allow or block order execution (scanning continues either way) |
 | `/mode` | Switch between `monitor`, `semi_auto` and `auto` |
 | `/cancelall` | Cancel every open order on the exchange |
+| `/resolve` | List unhedged positions; `/resolve <id>` marks one as handled |
 
 In `semi_auto` mode each opportunity arrives as a message with **Approve** and **Skip** buttons (tagged `[SIM]` in simulation). In `monitor` mode nothing is sent; opportunities are only logged.
 
@@ -264,6 +265,7 @@ In `semi_auto` mode each opportunity arrives as a message with **Approve** and *
 | `GET` | `/orders` | Order history |
 | `POST` | `/orders/cancel-all` | Cancel all open orders |
 | `GET` | `/positions` | Open and closed positions |
+| `POST` | `/positions/{id}/resolve` | Mark an unhedged position as handled |
 | `GET` | `/logs` | Event log |
 | `GET` | `/settings` | Current configuration |
 | `POST` | `/bot/start`, `/bot/stop` | Start or stop the scanner |

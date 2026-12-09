@@ -43,16 +43,17 @@ Change the mode with `/mode` or `BOT_MODE` in `.env`. Arm with `/arm` or the das
 | `/startbot`, `/stopbot` | Start or stop the scanner |
 | `/mode` | Switch mode |
 | `/cancelall` | Emergency: cancel every open order on the exchange |
+| `/resolve` | List unhedged positions; `/resolve <id>` marks one as handled |
 
 The **Settings** menu under `/start` lets you change scan interval, minimum net edge, markets per scan and trade size without restarting.
 
 ## If a position becomes unhedged
 
-If only one leg of a trade fills, `/status` shows an unhedged warning and the bot refuses new trades. Open Polymarket, then either buy the missing side (to restore the hedge) or sell the side you hold (to exit). There is no button for the last step yet: mark the position as handled in the database, then re-arm the bot.
+If only one leg of a trade fills, `/status` shows an unhedged warning and the bot refuses new trades. Open Polymarket, then either buy the missing side (to restore the hedge) or sell the side you hold (to exit). Then tell the bot it has been handled:
 
-```bash
-sqlite3 db/app.db "UPDATE positions SET status='closed' WHERE status='unhedged';"
-```
+1. Send `/resolve` on Telegram to list unhedged positions with their IDs.
+2. Send `/resolve <id>` to mark one as handled (or call `POST /positions/{id}/resolve`). Its status becomes `closed_manual` and the lock is lifted.
+3. Re-arm with `/arm`. Resolving does not re-arm the bot on its own.
 
 ## Troubleshooting
 

@@ -51,7 +51,7 @@ All trades go through `bot/execution_engine/trade_service.py`, whatever triggere
    |---|---|---|
    | filled | filled | Position `open`, capital locked, opportunity `bundle_complete` |
    | killed | killed | Nothing held, opportunity marked failed |
-   | filled | killed (or the reverse) | Position `unhedged`, opportunity `partial_fill`, bot disarmed, Telegram alert, new trades blocked until resolved |
+   | filled | killed (or the reverse) | Position `unhedged`, opportunity `partial_fill`, bot disarmed, Telegram alert, new trades blocked until marked handled with `/resolve` |
 
 The CLOB client is synchronous, so execution runs in a worker thread (`asyncio.to_thread`) and never blocks the scheduler, Telegram or the API.
 
