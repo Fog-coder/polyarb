@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     trade_size_usdc: float = 50
     leg1_timeout_seconds: int = 3
     max_open_orders: int = 3
+    max_open_positions: int = 5
+    slippage_buffer: float = 0.003  # extra margin per bundle on top of taker fees
     bot_mode: str = "semi_auto"
     simulation: bool = True
 

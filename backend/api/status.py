@@ -12,15 +12,9 @@ router = APIRouter()
 def get_status(db: Session = Depends(get_db)):
     bot_state.reset_daily_if_needed()
     
-    # Recalculate capital locked from DB if in-memory is zero (e.g. after restart)
+    bot_state.sync_from_db(db)
     cap_locked = bot_state.capital_locked
-    if cap_locked == 0:
-        from backend.models.order import Order
-        # Simple heuristic: each unique opportunity_id with filled orders represents locked capital
-        # In a real app, this would be more precise based on positions
-        count = db.query(Order.opportunity_id).filter(Order.status.in_(["filled", "FILLED", "completed"])).distinct().count()
-        cap_locked = count * 100.0 # Assuming 100 USDC per bundle as per user's expectation
-        
+
     # Recalculate wallet balance
     if settings.simulation:
         wallet_bal = 1000.0 - cap_locked
@@ -28,7 +22,7 @@ def get_status(db: Session = Depends(get_db)):
         try:
             from bot.execution_engine.order_manager import OrderManager
             om = OrderManager.from_settings(settings)
-            wallet_bal = om.get_wallet_balance(settings.polymarket_wallet_address)
+            wallet_bal = om.get_wallet_balance()
         except Exception:
             wallet_bal = 0.0
 
@@ -37,6 +31,9 @@ def get_status(db: Session = Depends(get_db)):
         armed=bot_state.armed,
         mode=bot_state.mode,
         open_orders=bot_state.open_orders,
+        open_positions=bot_state.open_positions,
+        trades_today=bot_state.trades_today,
+        unhedged_exposure=bot_state.unhedged_exposure,
         capital_locked=cap_locked,
         daily_pnl=bot_state.daily_pnl,
         last_scan_at=bot_state.last_scan_at,

@@ -1,8 +1,20 @@
+"""Buys YES and NO of the same market as one hedged bundle.
+
+Both legs are sent at the same moment as Fill-Or-Kill orders for the SAME
+number of shares. FOK means each leg either fills completely at the quoted
+price (or better) or does not fill at all, so the only bad outcome left is
+"one leg filled, the other was killed". That case is reported as
+`partial_fill` with the unhedged amount, so the caller can stop trading and
+alert a human.
+
+This class is synchronous (the CLOB client is blocking). Async callers must
+run it with `await asyncio.to_thread(executor.execute_bundle, ...)`.
+"""
 import logging
-import time
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+
 from bot.execution_engine.order_manager import OrderManager
-from bot.execution_engine.state_machine import OrderStatus, next_state
+from bot.execution_engine.partial_fill_guard import check_bundle_hedge
 
 logger = logging.getLogger(__name__)
 
@@ -10,57 +22,44 @@ logger = logging.getLogger(__name__)
 class BundleExecutor:
     def __init__(self, order_manager: OrderManager, leg1_timeout: int = 3):
         self.om = order_manager
-        self.leg1_timeout = leg1_timeout
+        self.timeout = leg1_timeout  # kept for compatibility; FOK orders do not wait
 
     def execute_bundle(self, opp_data: dict) -> dict:
-        result = {"leg1": None, "leg2": None, "status": "failed"}
-
-        # Calculate tokens to buy based on USDC size
-        token_size_yes = round(opp_data["size"] / opp_data["yes_ask"], 2)
-        
-        # Place leg 1 (YES token)
-        leg1 = self.om.place_limit_order(
-            token_id=opp_data["token_yes_id"],
-            side="BUY", price=opp_data["yes_ask"], size=token_size_yes
-        )
-        if not leg1:
+        """
+        opp_data keys: token_yes_id, token_no_id, yes_ask, no_ask, shares,
+        and optionally tick_size, neg_risk.
+        """
+        shares = float(opp_data["shares"])
+        result = {"leg1": None, "leg2": None, "status": "failed", "shares": shares, "hedge": None}
+        if shares <= 0:
+            result["status"] = "invalid_size"
             return result
 
-        # Wait for fill (real mode) or skip (simulation)
-        if self.om.simulation:
-            logger.info("[SIM] Skipping fill wait for leg1")
-            filled = True
+        common = {
+            "side": "BUY",
+            "size": shares,
+            "tick_size": str(opp_data.get("tick_size", "0.01")),
+            "neg_risk": bool(opp_data.get("neg_risk", False)),
+            "order_type": "FOK",
+        }
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_yes = pool.submit(self.om.place_order, token_id=opp_data["token_yes_id"],
+                                  price=opp_data["yes_ask"], **common)
+            fut_no = pool.submit(self.om.place_order, token_id=opp_data["token_no_id"],
+                                 price=opp_data["no_ask"], **common)
+            leg_yes, leg_no = fut_yes.result(), fut_no.result()
+
+        result["leg1"], result["leg2"] = leg_yes, leg_no
+        hedge = check_bundle_hedge(leg_yes, leg_no)
+        result["hedge"] = hedge
+
+        yes_ok = leg_yes.get("status") == "FILLED"
+        no_ok = leg_no.get("status") == "FILLED"
+        if yes_ok and no_ok and hedge["is_hedged"]:
+            result["status"] = "bundle_complete"
+        elif not yes_ok and not no_ok:
+            result["status"] = "no_fill"
         else:
-            filled = self._wait_for_fill(leg1.get("orderID"), self.leg1_timeout)
-
-        if not filled:
-            self.om.cancel_order(leg1.get("orderID"))
-            result["status"] = "leg1_timeout"
-            return result
-
-        # Calculate tokens for leg 2
-        token_size_no = round(opp_data["size"] / opp_data["no_ask"], 2)
-
-        # Place leg 2 (NO token)
-        leg2 = self.om.place_limit_order(
-            token_id=opp_data["token_no_id"],
-            side="BUY", price=opp_data["no_ask"], size=token_size_no
-        )
-        if not leg2:
-            result["leg1"] = leg1
-            result["status"] = "leg2_failed"
-            return result
-
-        result["leg1"] = leg1
-        result["leg2"] = leg2
-        result["status"] = "bundle_complete"
+            result["status"] = "partial_fill"
+        logger.info("Bundle %s: YES=%s NO=%s", result["status"], leg_yes.get("status"), leg_no.get("status"))
         return result
-
-    def _wait_for_fill(self, order_id: str, timeout: int) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            open_orders = self.om.get_open_orders()
-            if not any(o.get("orderID") == order_id for o in open_orders):
-                return True
-            time.sleep(0.5)
-        return False

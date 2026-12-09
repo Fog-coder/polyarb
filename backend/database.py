@@ -1,6 +1,11 @@
-from sqlalchemy import create_engine
+from pathlib import Path
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from backend.config import settings
+
+# SQLite cannot create the parent folder itself: make sure ./db exists on a fresh clone.
+if settings.database_url.startswith("sqlite:///"):
+    Path(settings.database_url.replace("sqlite:///", "", 1)).parent.mkdir(parents=True, exist_ok=True)
 
 engine = create_engine(
     settings.database_url,
@@ -15,6 +20,7 @@ Base = declarative_base()
 def init_db():
     from backend import models
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns()
     
     # Seed default settings from config
     db = SessionLocal()
@@ -34,6 +40,21 @@ def init_db():
             db.add(Setting(key=k, value=v))
     db.commit()
     db.close()
+
+
+def _add_missing_columns():
+    """Tiny forward-only migration: add columns that older databases do not have yet."""
+    inspector = inspect(engine)
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            continue
+        existing = {c["name"] for c in inspector.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in existing:
+                continue
+            col_type = col.type.compile(engine.dialect)
+            with engine.begin() as conn:
+                conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col_type}'))
 
 
 def get_db():

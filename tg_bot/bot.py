@@ -3,7 +3,7 @@ from telegram import BotCommand
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from tg_bot.handlers.commands import (
     status_cmd, startbot_cmd, stopbot_cmd,
-    arm_cmd, disarm_cmd, cancelall_cmd,
+    arm_cmd, disarm_cmd, cancelall_cmd, resolve_cmd,
     start_cmd, handle_callback, mode_cmd,
     handle_text_input
 )
@@ -22,6 +22,7 @@ async def post_init(application: Application):
         BotCommand("stopbot", "Stop background scheduler"),
         BotCommand("mode", "Change bot mode"),
         BotCommand("cancelall", "Cancel all open orders"),
+        BotCommand("resolve", "List or mark unhedged positions as handled"),
     ]
     await application.bot.set_my_commands(commands)
 
@@ -42,6 +43,7 @@ def main():
     app.add_handler(CommandHandler("disarm", disarm_cmd))
     app.add_handler(CommandHandler("mode", mode_cmd))
     app.add_handler(CommandHandler("cancelall", cancelall_cmd))
+    app.add_handler(CommandHandler("resolve", resolve_cmd))
     
     # Callback query handler for inline buttons
     app.add_handler(CallbackQueryHandler(handle_callback))

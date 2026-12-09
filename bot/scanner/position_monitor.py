@@ -1,140 +1,109 @@
-import logging
+"""Early exit: sell a hedged position back to the book when the bids pay more than we paid.
+
+Holding a YES+NO bundle to resolution pays 1 pUSD per share. If, before that,
+best YES bid + best NO bid (minus taker fees) is above what we paid, selling
+now locks the profit earlier and frees the capital.
+"""
 import asyncio
+import datetime
+import logging
+
 from backend.config import settings
 from backend.core.bot_state import bot_state
-from bot.scanner.orderbook_reader import OrderBookReader
-from bot.execution_engine.order_manager import OrderManager
-from bot.execution_engine.exit_executor import ExitExecutor
-from backend.repositories.log_repo import create_log
-from sqlalchemy.orm import Session
 from backend.database import SessionLocal
 from backend.models.position import Position
+from backend.repositories.log_repo import create_log
+from bot.execution_engine.exit_executor import ExitExecutor
+from bot.execution_engine.order_manager import OrderManager
+from bot.scanner.book_utils import best_price, depth_at_price
+from bot.scanner.edge_calculator import taker_fee_per_share
+from bot.scanner.orderbook_reader import OrderBookReader
 from tg_bot.handlers.alerts import send_alert
-import datetime
 
 logger = logging.getLogger(__name__)
 
-async def check_open_positions():
-    if not getattr(settings, 'early_exit_enabled', True):
-        return
 
-    # Check mode: only auto exit if armed and in auto mode
+def evaluate_exit(pos: Position, books: dict, fee_rate: float = 0.0, fee_exponent: float = 1.0) -> dict | None:
+    yes_bids = books.get(pos.token_yes_id, {}).get("bids", [])
+    no_bids = books.get(pos.token_no_id, {}).get("bids", [])
+    yes_bid, no_bid = best_price(yes_bids), best_price(no_bids)
+    if not yes_bid or not no_bid:
+        return None
+    shares = min(pos.size_yes, pos.size_no)
+    if depth_at_price(yes_bids, yes_bid, "SELL") < shares or depth_at_price(no_bids, no_bid, "SELL") < shares:
+        return None
+
+    fees = taker_fee_per_share(yes_bid, fee_rate, fee_exponent) + taker_fee_per_share(no_bid, fee_rate, fee_exponent)
+    proceeds_per_share = yes_bid + no_bid - fees - settings.slippage_buffer
+    profit_per_share = proceeds_per_share - pos.avg_cost
+    profit_percent = profit_per_share / pos.avg_cost if pos.avg_cost else 0.0
+    if profit_percent <= settings.min_early_exit_profit_percent:
+        return None
+    return {
+        "yes_bid": yes_bid,
+        "no_bid": no_bid,
+        "profit_percent": profit_percent,
+        "profit_usd": round(profit_per_share * shares, 4),
+    }
+
+
+async def check_open_positions():
+    if not settings.early_exit_enabled:
+        return
     if bot_state.mode != "auto" or not bot_state.armed:
         return
 
-    db: Session = SessionLocal()
+    db = SessionLocal()
     try:
-        open_positions = db.query(Position).filter(Position.status == "open").all()
+        open_positions = db.query(Position).filter(
+            Position.status == "open", Position.token_yes_id.isnot(None), Position.token_no_id.isnot(None)
+        ).all()
         if not open_positions:
             return
 
-        reader = OrderBookReader()
-        
-        # Collect token IDs
-        all_token_ids = []
-        for p in open_positions:
-            if p.token_yes_id and p.token_no_id:
-                all_token_ids.extend([p.token_yes_id, p.token_no_id])
+        token_ids = [t for p in open_positions for t in (p.token_yes_id, p.token_no_id)]
+        books = await OrderBookReader().get_batch_books(token_ids)
 
-        if not all_token_ids:
-            return
+        om = OrderManager.from_settings(settings)
+        executor = ExitExecutor(om)
+        for pos in open_positions:
+            exit_plan = evaluate_exit(pos, books)
+            if not exit_plan:
+                continue
 
-        # Fetch all books in batch
-        all_bids = await reader.get_batch_books(all_token_ids)
+            result = await asyncio.to_thread(executor.execute_early_exit, {
+                "token_yes_id": pos.token_yes_id,
+                "token_no_id": pos.token_no_id,
+                "size_yes": pos.size_yes,
+                "size_no": pos.size_no,
+                "tick_size": pos.tick_size or "0.01",
+                "neg_risk": bool(pos.neg_risk),
+            }, exit_plan["yes_bid"], exit_plan["no_bid"])
 
-        async def evaluate_position(pos):
-            try:
-                yes_bids = all_bids.get(pos.token_yes_id, [])
-                no_bids = all_bids.get(pos.token_no_id, [])
-
-                def get_best_bid(bids):
-                    if not bids: return 0.0
-                    return float(bids[0].get("price", 0)) if isinstance(bids[0], dict) else float(getattr(bids[0], "price", 0))
-
-                yes_bid = get_best_bid(yes_bids)
-                no_bid = get_best_bid(no_bids)
-
-                if yes_bid == 0 or no_bid == 0:
-                    return None
-
-                # Calculate current exit edge (same logic as arb but for exit)
-                # We use the sum of bids for the exit value
-                bundle_bid_sum = yes_bid + no_bid
-                edge_gross = bundle_bid_sum - pos.avg_cost
-                
-                # Net edge: subtract fees and slippage to match arb logic
-                # Using same defaults as in edge_calculator.py
-                fee_rate = getattr(settings, 'fee_rate', 0.002)
-                slippage_buffer = getattr(settings, 'slippage_buffer', 0.003)
-                edge_net = edge_gross - fee_rate - slippage_buffer
-
-                min_edge_exit = getattr(settings, 'min_early_exit_profit_percent', 0.02)
-
-                if edge_net > min_edge_exit:
-                    return {
-                        "position": pos,
-                        "yes_bid": yes_bid,
-                        "no_bid": no_bid,
-                        "profit_percent": edge_net,
-                        "profit_usd": edge_net * ((pos.size_yes + pos.size_no) / 2)
-                    }
-                return None
-            except Exception as e:
-                logger.error(f"Error evaluating position {pos.id}: {e}")
-                return None
-
-        tasks = [evaluate_position(p) for p in open_positions]
-        results = await asyncio.gather(*tasks)
-        opportunities = [r for r in results if r is not None]
-
-        if opportunities:
-            om = OrderManager.from_settings(settings)
-            executor = ExitExecutor(om, timeout=settings.leg1_timeout_seconds)
-
-            for opp in opportunities:
-                pos = opp["position"]
-                pos_dict = {
-                    "token_yes_id": pos.token_yes_id,
-                    "token_no_id": pos.token_no_id,
-                    "size_yes": pos.size_yes,
-                    "size_no": pos.size_no
-                }
-                
-                result = executor.execute_early_exit(pos_dict, opp["yes_bid"], opp["no_bid"])
-                
-                if result["status"] == "exit_complete":
-                    pos.status = "closed"
-                    # Update bot state (release capital, decrement open orders)
-                    bot_state.open_orders -= 2
-                    bot_state.capital_locked -= ((pos.size_yes + pos.size_no) / 2 * pos.avg_cost)
-                    bot_state.daily_pnl += opp["profit_usd"]
-                    
-                    db.commit()
-
-                    sim_tag = " [SIM]" if settings.simulation else ""
-                    alert_msg = (
-                        f"🚀 <b>Early Exit Executed!</b>{sim_tag}\n\n"
-                        f"📈 <b>Market:</b> <code>{pos.market_id}</code>\n"
-                        f"💰 <b>Net Profit:</b> <code>+{opp['profit_percent']*100:.2f}% (${opp['profit_usd']:.2f})</code>\n"
-                        f"🔓 <b>Capital Freed.</b>"
-                    )
-                    try:
-                        await send_alert(alert_msg)
-                    except:
-                        pass
-                    create_log(db, "INFO", "execution", f"Early exit complete for {pos.id}, profit: {opp['profit_usd']:.2f}")
-
-                elif result["status"] == "partial_exit":
-                    pos.status = "partial_close"
-                    db.commit()
-                    create_log(db, "WARNING", "execution", f"Partial exit for {pos.id}")
-                    try:
-                        await send_alert(f"⚠️ <b>Partial Exit Alert</b>\nMarket: <code>{pos.market_id}</code>\nManual intervention may be required.")
-                    except:
-                        pass
-
+            sim = " [SIM]" if settings.simulation else ""
+            if result["status"] == "exit_complete":
+                pos.status = "closed"
+                bot_state.daily_pnl += exit_plan["profit_usd"]
+                db.commit()
+                create_log(db, "INFO", "execution",
+                           f"Early exit complete for {pos.id}, profit: {exit_plan['profit_usd']:.2f}")
+                await send_alert(
+                    f"🚀 <b>Early exit</b>{sim}\n\n📈 <b>Market:</b> <code>{pos.market_id}</code>\n"
+                    f"💰 <b>Profit:</b> <code>+{exit_plan['profit_percent'] * 100:.2f}% "
+                    f"(${exit_plan['profit_usd']:.2f})</code>"
+                )
+            elif result["status"] == "partial_exit":
+                pos.status = "unhedged"
+                db.commit()
+                bot_state.armed = False
+                create_log(db, "ERROR", "execution", f"Partial exit for {pos.id}. Bot disarmed.")
+                await send_alert(
+                    f"🚨 <b>Partial exit</b>{sim}: only one leg sold on <code>{pos.market_id}</code>. "
+                    f"Bot disarmed, manual intervention needed."
+                )
+        bot_state.sync_from_db(db)
     except Exception as e:
-        logger.error("Position monitor error: %s", e)
-        create_log(db, "ERROR", "scanner", f"Position monitor: {str(e)}")
+        logger.exception("Position monitor error")
+        create_log(db, "ERROR", "scanner", f"Position monitor: {e}")
     finally:
         db.close()

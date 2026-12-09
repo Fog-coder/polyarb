@@ -1,113 +1,67 @@
-import logging
-import json
 import asyncio
-from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import BookParams
-from typing import Optional, Dict, List
+import logging
+from typing import Dict, List, Optional
+
+import httpx
+
+from bot.scanner.book_utils import best_price, depth_at_price, normalize_book
 
 logger = logging.getLogger(__name__)
 
+CLOB_HOST = "https://clob.polymarket.com"
+
 
 class OrderBookReader:
-    def __init__(self, host: str = "https://clob.polymarket.com"):
-        self.client = ClobClient(host=host, chain_id=137)
+    """Reads public order books from the Polymarket CLOB (no auth needed)."""
 
-    async def _get_asks(self, token_id: str):
+    def __init__(self, host: str = CLOB_HOST, chunk_size: int = 50):
+        self.host = host.rstrip("/")
+        self.chunk_size = chunk_size
+
+    async def get_book(self, token_id: str) -> Dict[str, list]:
         try:
-            # Wrap blocking call in a thread
-            book = await asyncio.to_thread(self.client.get_order_book, token_id=token_id)
-            if not book:
-                logger.debug("get_order_book(%s): empty response", token_id[:20])
-                return []
-            # Handle both dict and OrderBookSummary object
-            if isinstance(book, dict):
-                asks = book.get("asks", [])
-            else:
-                asks = getattr(book, "asks", []) or []
-            return asks
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.get(f"{self.host}/book", params={"token_id": token_id})
+                resp.raise_for_status()
+                return normalize_book(resp.json())
         except Exception as e:
-            logger.error("Failed to read order book for %s: %s", token_id, e)
-            return []
+            logger.error("Failed to read order book for %s: %s", token_id[:20], e)
+            return {"asks": [], "bids": []}
 
-    async def get_batch_books(self, token_ids: List[str]) -> Dict[str, List]:
+    async def get_batch_books(self, token_ids: List[str]) -> Dict[str, Dict[str, list]]:
+        """Fetch many books with the batch endpoint.
+
+        Returns {token_id: {"asks": [(price, size), ...cheapest first],
+                            "bids": [(price, size), ...highest first]}}.
         """
-        Fetches multiple order books in batches for maximum efficiency.
-        Returns a dict mapping token_id to asks list.
-        """
-        results = {}
         if not token_ids:
-            return results
+            return {}
+        chunks = [token_ids[i:i + self.chunk_size] for i in range(0, len(token_ids), self.chunk_size)]
 
-        # Polymarket CLOB supports batching. We'll use chunks of 50 to stay safe.
-        chunk_size = 50
-        chunks = [token_ids[i:i + chunk_size] for i in range(0, len(token_ids), chunk_size)]
-
-        async def fetch_chunk(chunk_ids):
+        async def fetch_chunk(client: httpx.AsyncClient, chunk_ids: List[str]):
             try:
-                params = [BookParams(token_id=tid) for tid in chunk_ids]
-                # get_order_books is SYNC, so wrap in thread
-                books = await asyncio.to_thread(self.client.get_order_books, params)
-                chunk_results = {}
-                for tid, book in zip(chunk_ids, books):
-                    if isinstance(book, dict):
-                        chunk_results[tid] = book.get("asks", [])
-                    else:
-                        chunk_results[tid] = getattr(book, "asks", []) or []
-                return chunk_results
+                resp = await client.post(f"{self.host}/books", json=[{"token_id": t} for t in chunk_ids])
+                resp.raise_for_status()
+                books = resp.json() or []
+                # Match by asset_id rather than position, in case the API skips a token.
+                by_id = {b.get("asset_id"): normalize_book(b) for b in books if isinstance(b, dict)}
+                return {tid: by_id.get(tid, {"asks": [], "bids": []}) for tid in chunk_ids}
             except Exception as e:
                 logger.error("Failed to fetch batch books: %s", e)
-                return {tid: [] for tid in chunk_ids}
+                return {tid: {"asks": [], "bids": []} for tid in chunk_ids}
 
-        # Fetch all chunks in parallel (usually just 2-4 chunks)
-        tasks = [fetch_chunk(c) for c in chunks]
-        chunk_outputs = await asyncio.gather(*tasks)
-        
-        for co in chunk_outputs:
-            results.update(co)
-        
+        results: Dict[str, Dict[str, list]] = {}
+        async with httpx.AsyncClient(timeout=15) as client:
+            outputs = await asyncio.gather(*(fetch_chunk(client, c) for c in chunks))
+        for out in outputs:
+            results.update(out)
         return results
 
     async def get_best_ask(self, token_id: str) -> Optional[float]:
-        asks = await self._get_asks(token_id)
-        if asks and len(asks) > 0:
-            if isinstance(asks[0], dict):
-                return float(asks[0].get("price", 0))
-            return float(getattr(asks[0], "price", 0))
-        return None
+        return best_price((await self.get_book(token_id))["asks"])
+
+    async def get_best_bid(self, token_id: str) -> Optional[float]:
+        return best_price((await self.get_book(token_id))["bids"])
 
     async def get_depth_at_price(self, token_id: str, max_price: float) -> float:
-        try:
-            asks = await self._get_asks(token_id)
-            if not asks: return 0.0
-            depth = 0.0
-            for ask in asks:
-                price = float(ask.get("price", 0)) if isinstance(ask, dict) else float(getattr(ask, "price", 0))
-                size = float(ask.get("size", 0)) if isinstance(ask, dict) else float(getattr(ask, "size", 0))
-                if price <= max_price:
-                    depth += size
-                else:
-                    break
-            return depth
-        except Exception:
-            return 0.0
-
-    async def get_binary_market_prices(self, market_data: dict) -> Optional[Dict]:
-        raw = market_data.get("clobTokenIds")
-        if not raw: return None
-        try:
-            token_ids = json.loads(raw) if isinstance(raw, str) else raw
-            if not isinstance(token_ids, list) or len(token_ids) < 2: return None
-            
-            # Fetch both token asks in parallel
-            yes_task = self.get_best_ask(token_ids[0])
-            no_task = self.get_best_ask(token_ids[1])
-            yes_ask, no_ask = await asyncio.gather(yes_task, no_task)
-            
-            return {
-                "yes_token_id": token_ids[0],
-                "no_token_id": token_ids[1],
-                "yes_ask": yes_ask,
-                "no_ask": no_ask,
-            }
-        except Exception:
-            return None
+        return depth_at_price((await self.get_book(token_id))["asks"], max_price, "BUY")

@@ -1,9 +1,9 @@
 import os
 import sys
-from py_clob_client.client import ClobClient
+from py_clob_client_v2 import ClobClient
 from dotenv import load_dotenv
 
-# Aggiunge il root al path per importare backend
+# Add the project root to sys.path so `backend` can be imported
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def setup_polymarket_auth():
@@ -11,10 +11,10 @@ def setup_polymarket_auth():
     
     private_key = os.getenv("POLYMARKET_PRIVATE_KEY")
     if not private_key:
-        print("ERRORE: POLYMARKET_PRIVATE_KEY non trovata nel file .env")
+        print("ERROR: POLYMARKET_PRIVATE_KEY not found in .env")
         return
 
-    print("Connessione a Polymarket CLOB...")
+    print("Connecting to the Polymarket CLOB...")
     try:
         client = ClobClient(
             host="https://clob.polymarket.com",
@@ -22,22 +22,22 @@ def setup_polymarket_auth():
             key=private_key
         )
 
-        print("Generazione/Recupero credenziali API L2...")
-        creds = client.create_or_derive_api_creds()
+        print("Creating or deriving L2 API credentials...")
+        creds = client.create_or_derive_api_key()
         
-        print("\n--- COPIA QUESTI VALORI NEL TUO FILE .env ---\n")
+        print("\n--- COPY THESE VALUES INTO YOUR .env FILE ---\n")
         print(f"POLYMARKET_API_KEY={creds.api_key}")
         print(f"POLYMARKET_API_SECRET={creds.api_secret}")
         print(f"POLYMARKET_API_PASSPHRASE={creds.api_passphrase}")
         print("\n--------------------------------------------\n")
         
-        print("NOTA: Assicurati che POLYMARKET_FUNDER_ADDRESS sia impostato sul tuo indirizzo proxy di Polymarket.")
-        print("Puoi trovarlo nelle impostazioni del profilo su polymarket.com")
+        print("NOTE: set POLYMARKET_FUNDER_ADDRESS to your Polymarket proxy wallet address.")
+        print("You can find it in your profile settings on polymarket.com")
 
     except Exception as e:
-        print(f"\n--- ERRORE DETTAGLIATO ---")
-        print(f"Tipo errore: {type(e).__name__}")
-        print(f"Messaggio: {str(e)}")
+        print("\n--- ERROR DETAILS ---")
+        print(f"Type: {type(e).__name__}")
+        print(f"Message: {e}")
         if hasattr(e, 'status_code'):
             print(f"Status Code: {e.status_code}")
         if hasattr(e, 'error_message'):

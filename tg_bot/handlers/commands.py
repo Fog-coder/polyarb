@@ -12,9 +12,8 @@ from backend.database import SessionLocal
 from backend.repositories.log_repo import create_log
 from backend.repositories.opportunity_repo import get_opportunity, update_status
 from backend.models.order import Order
-from backend.models.position import Position
 from bot.execution_engine.order_manager import OrderManager
-from bot.execution_engine.bundle_executor import BundleExecutor
+from bot.execution_engine.trade_service import execute_opportunity, format_execution_message
 from tg_bot.auth import is_authorized
 from tg_bot.handlers.keyboards import main_menu_keyboard, mode_menu_keyboard, settings_menu_keyboard
 from tg_bot.handlers.alerts import send_alert
@@ -26,6 +25,8 @@ user_states = {}  # Store setting modification state: {chat_id: {"key": str, "me
 
 def get_status_text():
     bot_state.reset_daily_if_needed()
+    with SessionLocal() as db:
+        bot_state.sync_from_db(db)
     status_emoji = "🟢 RUNNING" if bot_state.running else "🔴 STOPPED"
     armed_emoji = "🛡️ ARMED (Execution Enabled)" if bot_state.armed else "👁️ DISARMED (Scan Only)"
     
@@ -34,138 +35,29 @@ def get_status_text():
         f"🔌 <b>System:</b> <code>{status_emoji}</code>\n"
         f"⚔️ <b>Mode:</b> <code>{armed_emoji}</code>\n"
         f"📊 <b>Strategy:</b> <code>{bot_state.mode}</code>\n"
-        f"📦 <b>Open Orders:</b> <code>{bot_state.open_orders}</code>\n"
+        f"📦 <b>Open Positions:</b> <code>{bot_state.open_positions}</code>\n"
         f"🔒 <b>Capital Locked:</b> <code>${bot_state.capital_locked:,.2f}</code>\n"
         f"💰 <b>Daily P&L:</b> <code>{bot_state.daily_pnl:+.2f}</code>\n"
+        f"🔁 <b>Trades today:</b> <code>{bot_state.trades_today}</code>\n"
     )
+    if bot_state.unhedged_exposure:
+        text += "\n🚨 <b>Unhedged position open: manual action needed.</b>\n"
     return text
 
 async def execute_and_report(query, opp_id):
-    await query.edit_message_text("⏳ <b>Execution started...</b>", parse_mode=ParseMode.HTML)
-    
-    def _do_execute():
-        try:
-            with SessionLocal() as db:
-                opp = get_opportunity(db, opp_id)
-                if not opp:
-                    return None, None
-
-                om = OrderManager.from_settings(settings)
-                executor = BundleExecutor(om, leg1_timeout=settings.leg1_timeout_seconds)
-                opp_data = {
-                    "token_yes_id": opp.token_yes_id,
-                    "token_no_id": opp.token_no_id,
-                    "yes_ask": opp.best_ask_yes,
-                    "no_ask": opp.best_ask_no,
-                    "size": settings.trade_size_usdc,
-                }
-                # This blocking call is now safe because we run _do_execute in a thread
-                result = executor.execute_bundle(opp_data)
-
-                # Update DB with orders
-                if result.get("leg1"):
-                    leg1 = result["leg1"]
-                    order1 = Order(
-                        id=f"tg_{opp.id}_leg1_{int(datetime.datetime.utcnow().timestamp())}",
-                        opportunity_id=opp.id,
-                        leg=1,
-                        side="BUY_YES",
-                        token_id=leg1.get("tokenID"),
-                        price=leg1.get("price"),
-                        size=leg1.get("size"),
-                        status=leg1.get("status", "placed"),
-                        order_id=leg1.get("orderID"),
-                        placed_at=datetime.datetime.utcnow()
-                    )
-                    db.add(order1)
-
-                if result.get("leg2"):
-                    leg2 = result["leg2"]
-                    order2 = Order(
-                        id=f"tg_{opp.id}_leg2_{int(datetime.datetime.utcnow().timestamp())}",
-                        opportunity_id=opp.id,
-                        leg=2,
-                        side="BUY_NO",
-                        token_id=leg2.get("tokenID"),
-                        price=leg2.get("price"),
-                        size=leg2.get("size"),
-                        status=leg2.get("status", "placed"),
-                        order_id=leg2.get("orderID"),
-                        placed_at=datetime.datetime.utcnow()
-                    )
-                    db.add(order2)
-
-                update_status(db, opp.id, "executed")
-
-                # Create a Position record
-                pos = Position(
-                    id=f"pos_{opp.id}",
-                    market_id=opp.market_id,
-                    size_yes=float(settings.trade_size_usdc) / opp.best_ask_yes if opp.best_ask_yes else 0,
-                    size_no=float(settings.trade_size_usdc) / opp.best_ask_no if opp.best_ask_no else 0,
-                    avg_cost=opp.bundle_cost,
-                    payout_expected=float(settings.trade_size_usdc) * 2,
-                    status="open",
-                    created_at=datetime.datetime.utcnow()
-                )
-                db.add(pos)
-                db.commit()
-
-                # Extract basic data to return safely without keeping SQLAlchemy models attached
-                return result, {
-                    "market_id": opp.market_id,
-                    "best_ask_yes": opp.best_ask_yes,
-                    "best_ask_no": opp.best_ask_no,
-                }
-        except Exception as e:
-            logger.error("Execution failed for opportunity %s: %s", opp_id, e, exc_info=True)
-            # Send alert to admin via Telegram (called from thread, so use run_coroutine_threadsafe)
-            import asyncio
-            loop = asyncio.get_event_loop()
-            asyncio.run_coroutine_threadsafe(
-                send_alert(f"❌ Execution failed for opportunity {opp_id}: {str(e)}"),
-                loop
-            )
-            return None, None
-
-    # Run DB + Execution in a background thread to unblock the asyncio event loop
-    result_tuple = await asyncio.to_thread(_do_execute)
-    if not result_tuple[0]:
+    await query.edit_message_text("⏳ <b>Executing both legs...</b>", parse_mode=ParseMode.HTML)
+    result = await execute_opportunity(opp_id, source="telegram")
+    if result["status"] == "not_found":
         await query.edit_message_text("❌ Opportunity not found in DB anymore.", parse_mode=ParseMode.HTML)
         return
+    await query.edit_message_text(format_execution_message(result), parse_mode=ParseMode.HTML)
 
-    result, opp_data = result_tuple
-
-    bot_state.open_orders += 2 if result.get("leg2") else 1
-    bot_state.capital_locked += float(settings.trade_size_usdc)
-    
-    leg1 = result.get("leg1", {})
-    leg2 = result.get("leg2", {})
-    sim_tag = " [SIM]" if settings.simulation else ""
-
-    await query.edit_message_text(
-        f"✅ <b>Arbitrage Executed!</b>{sim_tag}\n\n"
-        f"📈 <b>Market:</b> <code>{opp_data['market_id']}</code>\n\n"
-        f"<b>Leg 1 (YES):</b>\n"
-        f"🔹 Price: <code>${float(leg1.get('price', 0) if leg1.get('price') is not None else 0):.3f}</code>\n"
-        f"🔹 Size: <code>{leg1.get('size')}</code>\n\n"
-        f"<b>Leg 2 (NO):</b>\n"
-        f"🔹 Price: <code>${float(leg2.get('price', 0) if leg2.get('price') is not None else 0):.3f}</code>\n"
-        f"🔹 Size: <code>{leg2.get('size')}</code>\n\n"
-        f"🚀 Status: <b>{result['status']}</b>",
-        parse_mode=ParseMode.HTML
-    )
 
 def _do_cancel_all() -> tuple[int, int]:
     om = OrderManager.from_settings(settings)
     open_orders = om.get_open_orders()
-    cancelled_count = 0
+    cancelled_count = len(open_orders) if open_orders and om.cancel_all() else 0
     with SessionLocal() as db:
-        for order in open_orders:
-            order_id = order.get("orderID") or order.get("id")
-            if order_id and om.cancel_order(order_id):
-                cancelled_count += 1
-                
         # Fallback to update any remaining hanging orders in DB
         updated = db.query(Order).filter(Order.status.in_(["pending", "placed"])).update(
             {"status": "cancelled"}
@@ -259,6 +151,41 @@ async def cancelall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         await update.message.reply_text(f"⚠️ Error cancelling orders: {e}")
+
+async def resolve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/resolve lists unhedged positions; /resolve <position_id> marks one as handled."""
+    if not is_authorized(update.effective_chat.id):
+        await update.message.reply_text("🚫 Unauthorized.")
+        return
+    from backend.models.position import Position
+
+    with SessionLocal() as db:
+        if not context.args:
+            unhedged = db.query(Position).filter(Position.status == "unhedged").all()
+            if not unhedged:
+                await update.message.reply_text("✅ No unhedged positions.")
+                return
+            lines = [f"<code>{p.id}</code> YES {p.size_yes} / NO {p.size_no}" for p in unhedged]
+            await update.message.reply_text(
+                "🚨 <b>Unhedged positions</b>\n" + "\n".join(lines) +
+                "\n\nClose or hedge them on Polymarket, then send <code>/resolve &lt;id&gt;</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        pos = db.query(Position).filter(Position.id == context.args[0]).first()
+        if not pos or pos.status != "unhedged":
+            await update.message.reply_text("❌ No unhedged position with that id.")
+            return
+        pos.status = "closed_manual"
+        db.commit()
+        create_log(db, "INFO", "telegram", f"Unhedged position {pos.id} marked as handled")
+        bot_state.sync_from_db(db)
+    await update.message.reply_text(
+        f"✅ Position marked as handled. Unhedged exposure left: "
+        f"<b>{'yes' if bot_state.unhedged_exposure else 'none'}</b>. Use /arm to resume trading.",
+        parse_mode=ParseMode.HTML,
+    )
+
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
