@@ -152,6 +152,41 @@ async def cancelall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"⚠️ Error cancelling orders: {e}")
 
+async def resolve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/resolve lists unhedged positions; /resolve <position_id> marks one as handled."""
+    if not is_authorized(update.effective_chat.id):
+        await update.message.reply_text("🚫 Unauthorized.")
+        return
+    from backend.models.position import Position
+
+    with SessionLocal() as db:
+        if not context.args:
+            unhedged = db.query(Position).filter(Position.status == "unhedged").all()
+            if not unhedged:
+                await update.message.reply_text("✅ No unhedged positions.")
+                return
+            lines = [f"<code>{p.id}</code> YES {p.size_yes} / NO {p.size_no}" for p in unhedged]
+            await update.message.reply_text(
+                "🚨 <b>Unhedged positions</b>\n" + "\n".join(lines) +
+                "\n\nClose or hedge them on Polymarket, then send <code>/resolve &lt;id&gt;</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        pos = db.query(Position).filter(Position.id == context.args[0]).first()
+        if not pos or pos.status != "unhedged":
+            await update.message.reply_text("❌ No unhedged position with that id.")
+            return
+        pos.status = "closed_manual"
+        db.commit()
+        create_log(db, "INFO", "telegram", f"Unhedged position {pos.id} marked as handled")
+        bot_state.sync_from_db(db)
+    await update.message.reply_text(
+        f"✅ Position marked as handled. Unhedged exposure left: "
+        f"<b>{'yes' if bot_state.unhedged_exposure else 'none'}</b>. Use /arm to resume trading.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()

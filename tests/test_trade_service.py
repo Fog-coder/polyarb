@@ -91,3 +91,22 @@ def test_opportunity_is_not_executed_twice(monkeypatch):
     asyncio.run(trade_service.execute_opportunity("m1_1"))
     again = asyncio.run(trade_service.execute_opportunity("m1_1"))
     assert again["status"] == "already_executed"
+
+
+def test_resolve_endpoint_clears_unhedged_lock(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    use_books(monkeypatch, 1000, 5)
+    add_opp()
+    asyncio.run(trade_service.execute_opportunity("m1_1"))
+    assert bot_state.unhedged_exposure is True
+
+    client = TestClient(app)
+    assert client.post("/positions/pos_m1_1/resolve").json()["unhedged_exposure"] is False
+    assert client.post("/positions/pos_m1_1/resolve").status_code == 409
+
+    bot_state.armed = True
+    use_books(monkeypatch, 1000, 1000)
+    add_opp("m1_2")
+    assert asyncio.run(trade_service.execute_opportunity("m1_2"))["status"] == "bundle_complete"
