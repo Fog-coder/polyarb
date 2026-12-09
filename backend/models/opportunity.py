@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, Text, Integer, ForeignKey
+from sqlalchemy import Column, String, Float, DateTime, Text, Integer, ForeignKey, Boolean
 from sqlalchemy.dialects.sqlite import DATETIME
 from backend.database import Base
 
@@ -17,8 +17,12 @@ class Opportunity(Base):
     best_ask_no = Column(Float, nullable=True)
     token_yes_id = Column(String, nullable=True)
     token_no_id = Column(String, nullable=True)
+    fee_rate = Column(Float, default=0.0)       # taker fee rate from the market's feeSchedule
+    fee_exponent = Column(Float, default=1.0)
+    tick_size = Column(String, default="0.01")
+    neg_risk = Column(Boolean, default=False)
     detected_at = Column(DATETIME, nullable=False)
-    status = Column(String, default="detected")  # detected, pending_approval, approved, executing, completed, skipped, cancelled
+    status = Column(String, default="detected")  # detected, approved, executing, executed, no_fill, partial_fill, rejected, skipped
     approved_at = Column(DATETIME, nullable=True)
     executed_at = Column(DATETIME, nullable=True)
     telegram_message_id = Column(Integer, nullable=True)

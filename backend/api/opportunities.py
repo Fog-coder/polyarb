@@ -9,9 +9,7 @@ from backend.repositories.opportunity_repo import (
     get_opportunities, update_status, get_opportunity
 )
 from backend.schemas.opportunity import OpportunityResponse
-from bot.execution_engine.order_manager import OrderManager
-from bot.execution_engine.bundle_executor import BundleExecutor
-from backend.models.order import Order
+from bot.execution_engine.trade_service import execute_opportunity
 
 router = APIRouter()
 
@@ -43,71 +41,16 @@ async def patch_opportunity(opp_id: str, body: OpportunityUpdate, db: Session = 
 
 
 @router.post("/{opp_id}/approve")
-def approve_opportunity(opp_id: str, db: Session = Depends(get_db)):
+async def approve_opportunity(opp_id: str, db: Session = Depends(get_db)):
     opp = get_opportunity(db, opp_id)
     if not opp:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    if opp.status != "detected":
+        raise HTTPException(status_code=409, detail=f"Opportunity already {opp.status}")
 
     update_status(db, opp_id, "approved")
+    if not (bot_state.armed or settings.simulation):
+        return {"status": "approved", "id": opp_id, "detail": "Bot is disarmed: arm it to execute"}
 
-    # Trigger execution if armed or simulation
-    if bot_state.armed or settings.simulation:
-        om = OrderManager.from_settings(settings)
-        executor = BundleExecutor(om, leg1_timeout=settings.leg1_timeout_seconds)
-        opp_data = {
-            "token_yes_id": opp.token_yes_id,
-            "token_no_id": opp.token_no_id,
-            "yes_ask": opp.best_ask_yes,
-            "no_ask": opp.best_ask_no,
-            "size": settings.trade_size_usdc,
-        }
-        result = executor.execute_bundle(opp_data)
-
-        # Save orders to DB with unique IDs
-        if result.get("leg1"):
-            leg1 = result["leg1"]
-            order1_id = f"sim_{opp_id}_leg1_{int(__import__('time').time()*1000)}"
-            order1 = Order(
-                id=order1_id,
-                opportunity_id=opp_id,
-                leg=1,
-                side="BUY_YES",
-                token_id=leg1.get("tokenID"),
-                price=leg1.get("price"),
-                size=leg1.get("size"),
-                status=leg1.get("status", "placed"),
-                order_id=leg1.get("orderID"),
-                placed_at=__import__('datetime').datetime.utcnow()
-            )
-            db.add(order1)
-
-        if result.get("leg2"):
-            leg2 = result["leg2"]
-            order2_id = f"sim_{opp_id}_leg2_{int(__import__('time').time()*1000)}"
-            order2 = Order(
-                id=order2_id,
-                opportunity_id=opp_id,
-                leg=2,
-                side="BUY_NO",
-                token_id=leg2.get("tokenID"),
-                price=leg2.get("price"),
-                size=leg2.get("size"),
-                status=leg2.get("status", "placed"),
-                order_id=leg2.get("orderID"),
-                placed_at=__import__('datetime').datetime.utcnow()
-            )
-            db.add(order2)
-
-        # Update opportunity status
-        update_status(db, opp_id, "executed")
-        opp.executed_at = __import__('datetime').datetime.utcnow()
-
-        # Update bot_state
-        bot_state.open_orders += 2 if result.get("leg2") else 1
-        bot_state.capital_locked += float(settings.trade_size_usdc)
-
-        db.commit()
-
-        return {"status": "executed", "id": opp_id, "execution": result}
-
-    return {"status": "approved", "id": opp_id}
+    result = await execute_opportunity(opp_id, source="api")
+    return {"status": result["status"], "id": opp_id, "execution": result}

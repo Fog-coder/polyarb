@@ -9,15 +9,18 @@ router = APIRouter()
 
 
 @router.post("/start")
-def start_bot(db: Session = Depends(get_db)):
+async def start_bot(db: Session = Depends(get_db)):
     bot_state.running = True
-    start_scheduler()
+    # async endpoint on purpose: AsyncIOScheduler must start inside a running event loop
+    if not start_scheduler():
+        bot_state.running = False
+        return {"status": "error", "detail": "scheduler failed to start, see logs"}
     create_log(db, "INFO", "api", "Bot started via API")
     return {"status": "started"}
 
 
 @router.post("/stop")
-def stop_bot(db: Session = Depends(get_db)):
+async def stop_bot(db: Session = Depends(get_db)):
     bot_state.running = False
     stop_scheduler()
     create_log(db, "INFO", "api", "Bot stopped via API")
