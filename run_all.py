@@ -10,8 +10,8 @@ logger = logging.getLogger("PolyArbRunner")
 
 def run_api():
     try:
-        logger.info("Starting API on http://0.0.0.0:8000")
-        uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info", access_log=False)
+        logger.info("Starting API on http://%s:%s", settings.api_host, settings.api_port)
+        uvicorn.run(app, host=settings.api_host, port=settings.api_port, log_level="info", access_log=False)
     except Exception as e:
         logger.error("API Error: %s", e)
 
