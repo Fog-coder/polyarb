@@ -292,7 +292,7 @@ arb_bot/
 ├── frontend/                   # single-file HTML dashboard
 ├── scripts/                    # API credential setup, DB reset, Telegram test
 ├── tests/                      # pytest suite
-├── docs/                       # design notes (in Italian)
+├── docs/                       # architecture, user guide, early-exit logic
 └── run_all.py                  # starts API + Telegram bot
 ```
 
@@ -320,6 +320,16 @@ Honest notes, because arbitrage bots are easy to oversell.
 - Docker image and a lightweight deployment for a Raspberry Pi
 
 ---
+
+## Further reading
+
+- [Architecture](docs/architecture.md): components, data flow, edge model and execution design
+- [User guide](docs/user-guide.md): day-to-day operation, modes, Telegram, troubleshooting
+- [Early exit](docs/early-exit.md): when and how open positions are sold before resolution
+
+## License
+
+[MIT](LICENSE)
 
 ## Disclaimer
 
