@@ -146,8 +146,8 @@ The CLOB client is blocking, so execution runs in a worker thread and never stal
 ### 1. Install
 
 ```bash
-git clone https://github.com/Fog-coder/arb_bot.git
-cd arb_bot
+git clone https://github.com/Fog-coder/polyarb.git
+cd polyarb
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -279,7 +279,7 @@ The API has no authentication and allows all CORS origins. Run it on `localhost`
 ## Project structure
 
 ```
-arb_bot/
+polyarb/
 ├── bot/
 │   ├── scheduler.py            # scan cycle and position-monitor jobs
 │   ├── scanner/                # Gamma market fetcher, CLOB order books, edge math, position monitor
