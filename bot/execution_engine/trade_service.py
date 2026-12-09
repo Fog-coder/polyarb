@@ -64,7 +64,7 @@ def _record_order(db, opp: Opportunity, leg_no: int, side: str, leg: Optional[di
         token_id=leg.get("tokenID"),
         price=float(leg.get("price") or 0),
         size=float(leg.get("size") or 0),
-        status="filled" if filled else "rejected",
+        status="filled" if filled else ("rejected" if leg.get("status") == "REJECTED" else "unknown"),
         order_id=leg.get("orderID"),
         placed_at=_now(),
         filled_at=_now() if filled else None,
@@ -161,8 +161,9 @@ def _execute_sync(opp_id: str, source: str) -> dict:
                 created_at=_now(),
             ))
             trip(f"partial fill on {opp.id}")
+            note = " Outcome of a leg is UNKNOWN: check the account on Polymarket." if result.get("uncertain") else ""
             create_log(db, "ERROR", "execution",
-                       f"[{source}] PARTIAL FILL {opp.id}: YES {yes_filled} / NO {no_filled}. Bot disarmed.")
+                       f"[{source}] PARTIAL FILL {opp.id}: YES {yes_filled} / NO {no_filled}. Bot disarmed.{note}")
         else:
             opp.status = "no_fill"
             create_log(db, "WARNING", "execution", f"[{source}] No fill for {opp.id}: {result['status']}")
@@ -202,7 +203,10 @@ def format_execution_message(result: dict) -> str:
             f"🚨 <b>PARTIAL FILL: position not hedged</b>{sim}\n\n"
             f"📈 <b>Market:</b> <code>{result['market_id']}</code>\n"
             f"YES leg: <code>{result['leg1'].get('status')}</code> · NO leg: <code>{result['leg2'].get('status')}</code>\n"
-            f"Unhedged YES: <code>{hedge.get('unhedged_yes', 0)}</code> · NO: <code>{hedge.get('unhedged_no', 0)}</code>\n\n"
+            f"Unhedged YES: <code>{hedge.get('unhedged_yes', 0)}</code> · NO: <code>{hedge.get('unhedged_no', 0)}</code>\n"
+            + ("⚠️ The outcome of a leg is <b>unknown</b>: check your positions and open orders "
+               "on Polymarket before trusting these numbers.\n" if result.get("uncertain") else "")
+            + "\n"
             f"The bot has been <b>disarmed</b>. Close or hedge the position manually, "
             f"then mark it closed and re-arm."
         )

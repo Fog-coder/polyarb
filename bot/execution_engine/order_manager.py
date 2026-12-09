@@ -6,7 +6,12 @@ Polymarket moved to CLOB V2 on 2026-04-28: orders signed with the old
 
 Every order returns a normalised dict:
     {"orderID", "tokenID", "side", "price", "size",
-     "status": "FILLED" | "REJECTED", "filled_size": float, "error": str | None}
+     "status": "FILLED" | "REJECTED" | "LIVE" | "UNKNOWN", "filled_size": float, "error": str | None}
+
+REJECTED means the exchange refused the order, so nothing was bought.
+UNKNOWN means the request failed in a way that does not tell us whether the
+order reached the exchange (timeout, connection error, 5xx). It must never be
+treated as "nothing happened": the caller has to stop and let a human check.
 
 In simulation mode no order is sent: the fill is decided against the live
 order book at the moment of execution, so a bundle can fail in simulation
@@ -95,9 +100,17 @@ class OrderManager:
                 PartialCreateOrderOptions(tick_size=str(tick_size), neg_risk=bool(neg_risk)),
                 order_type=getattr(OrderType, order_type),
             )
-        except Exception as e:  # FOK orders that cannot fill are rejected with an API error
-            logger.warning("Order rejected (%s %s @ %s x %s): %s", side, token_id[:12], price, size, e)
+        except Exception as e:
             base["error"] = str(e)
+            # A 4xx answer is the exchange refusing the order (a FOK that cannot fill
+            # comes back this way). Anything else, including a timeout after the
+            # request was sent, leaves the outcome unknown.
+            code = getattr(e, "status_code", None)
+            if isinstance(code, int) and 400 <= code < 500:
+                logger.warning("Order rejected (%s %s @ %s x %s): %s", side, token_id[:12], price, size, e)
+            else:
+                base["status"] = "UNKNOWN"
+                logger.error("Order outcome UNKNOWN (%s %s @ %s x %s): %s", side, token_id[:12], price, size, e)
             return base
 
         logger.info("Order response: %s", resp)

@@ -119,6 +119,7 @@ Every trade goes through a single entry point, `bot/execution_engine/trade_servi
 4. **Outcome.**
    - Both filled: a hedged position is stored and the capital is counted as locked.
    - Both killed: nothing happened, the opportunity is marked as failed.
+   - A leg's outcome is unknown (timeout, connection error, 5xx): it is **not** treated as "nothing happened". The bundle is handled like the next case and the alert tells you to check your account on Polymarket.
    - Only one filled: the position is stored as **`unhedged`**, the bot disarms itself, you get a Telegram alert, and new trades stay blocked until you close or hedge it by hand and mark it handled with `/resolve`.
 
 The CLOB client is blocking, so execution runs in a worker thread and never stalls the scanner, Telegram or the API.
